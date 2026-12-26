@@ -19,6 +19,34 @@ HDMI → TC358743 / RK628F → CSI2 DPHY → RKCIF /dev/video0 (MPLANE NV16 when
 CIF 使用 NV16 接收桥片的 YUV422 数据。启用 NV12 之前，需确认 CIF 支持
 4:2:0 色度抽样，并按 `QUERYBUF` 返回的长度核对写入范围。
 
+## H.265 编码与 SRTP
+
+KMPP 构建仅在 Luckfox PicoKVM 的 RV1106 设备树和已验证的 CE 驱动接口上声明
+`CONCURRENT_H265_VIDEO`。设备树的 `compatible` 必须依次且仅有
+`luckfox,pico-kvm`、`luckfox,pico`、`rockchip,rv1106` 三项。首次有效查询 crypto ABI 时，
+后端还会读取 `/sys/class/misc/onekvm-crypto-offload/` 的 `ktls_cached_calls`、
+`ktls_errors`、`tx_errors` 并尝试打开和关闭设备节点。缺少任一接口、读取不全、
+探测失败或使用 ROCKIT 时，Core 保留 H.265 的软件 SRTP 路径。这一选择在加载期间
+保持不变。使用同一 crypto ABI 的扩展也能看到该能力位。
+
+默认按上述条件选择。要关闭 H.265 并发卸载，可在 `onekvm.service` 的 systemd
+覆盖文件中加入以下设置，用 `systemctl daemon-reload` 重新加载，并重启
+`onekvm.service`。重启会断开当前连接。
+
+```ini
+[Service]
+Environment=ONEKVM_RK_MPP_H265_CE=off
+```
+
+删除该设置或将其改为 `auto` 后重新加载并重启服务，可恢复自动选择。其它值按
+`off` 处理。开关不改变 H.264 或 HTTPS 的策略。能力查询通过后，Core 注册时的
+独立探测和后续发包仍按原 crypto ABI 处理硬件错误。发包失败会停止发送整批数据。
+
+验收时固定同一输入、编码配置和浏览器，交错对照 `off` 和默认状态，另加并行
+HTTPS 下载与持续播放。确认浏览器协商 SRTP AEAD AES-128-GCM 并持续解码，分别检查
+媒体 `tx_packets` 与 HTTPS `ktls_dma_calls` 的增量及错误。同步记录整机和 Core CPU、
+码率、出包到帧回调的延迟、回调长间隔、丢包和冻结。不能以 TLS 计数代替媒体计数。
+
 ## Bound 路径
 
 PicoKVM KMPP 的纯码率／quality／QP 更新通过 `ONEKVM_RATE` 原地修改运行通道。
