@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <poll.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -47,11 +48,29 @@ static int mock_ioctl(int fd, unsigned long request, ...)
     return 0;
 }
 
+static int mock_diagnostic(FILE *stream, const char *format, ...)
+{
+    va_list args;
+    char line[256];
+    int len;
+
+    assert(stream == stderr);
+    va_start(args, format);
+    len = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    assert(strstr(line, "nal=") == NULL);
+    return len;
+}
+
+#define fprintf mock_diagnostic
+#define fopen(...) (assert(0 && "AU diagnostics must not create a file"), (FILE *)NULL)
 #define poll mock_poll
 #define ioctl mock_ioctl
 #include "../src/rk_mpp_encoder.c"
 #undef poll
 #undef ioctl
+#undef fopen
+#undef fprintf
 
 static struct rk_encoder *make_encoder(void)
 {
@@ -204,6 +223,14 @@ int main(void)
     next_flag = 0;
     assert(kmpp_drain_packets(encoder, 0) == 1);
     assert(encoder->q_count == 2 && encoder->qdrop == 13);
+
+    /* A parameter set without a picture still follows the normal packet
+     * path. Neither its bytes nor a payload dump belong in diagnostics. */
+    encoder->in_flight = 1;
+    next_nal = 0x67;
+    assert(kmpp_drain_packets(encoder, 0) == 1);
+    assert(encoder->q_count == 3 && encoder->au_done == 4 && !encoder->in_flight);
+    assert(encoder->queue[(encoder->q_head + 2) % RK_PACKET_QUEUE].data[4] == next_nal);
 
     encoder->vcodec_fd = -1;
     rk_encoder_destroy(encoder);

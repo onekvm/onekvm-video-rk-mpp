@@ -463,8 +463,8 @@ static bool au_is_keyframe(const uint8_t *data, size_t size)
     return au_scan_nal(data, size, &saw_start, false);
 }
 
-/* Count coded slices only. SPS/PPS-only packets must not advance au_done or
- * we QBUF a CIF slot VEPU is still reading. No start codes: one AU / frame. */
+/* Classify packets for diagnostics only. Every delivered AU still counts
+ * towards completion, including packets without a recognized slice. */
 static bool au_is_picture(const uint8_t *data, size_t size)
 {
     bool saw_start;
@@ -501,7 +501,6 @@ static int kmpp_drain_packets(struct rk_encoder *enc, int timeout_ms)
     static unsigned logged_fail;
     static unsigned logged_au;
     static unsigned logged_wrap;
-    static int dumped_poison;
 
     if (enc->vcodec_fd < 0 || enc->stream_cap == 0) {
         return 0;
@@ -527,7 +526,6 @@ static int kmpp_drain_packets(struct rk_encoder *enc, int timeout_ms)
         bool drop;
         bool picture;
         bool wrapped;
-        bool poison;
         uint64_t encoded_ns;
 
         pthread_mutex_lock(&enc->mutex);
@@ -574,25 +572,15 @@ static int kmpp_drain_packets(struct rk_encoder *enc, int timeout_ms)
         wrapped = ring_size != 0 &&
                   (uint64_t)start_off + (uint64_t)pkt.len > (uint64_t)ring_size;
         picture = au_is_picture(dst, pkt.len);
-        poison = !picture;
         if (logged_au < 8 || (wrapped && logged_wrap < 8) || pkt.len > 40000u) {
             fprintf(stderr,
-                    "rk-mpp: au len=%u off=%u ring=%u wrap=%d pic=%d flag=0x%x nal=%02x\n",
+                    "rk-mpp: au len=%u off=%u ring=%u wrap=%d pic=%d flag=0x%x\n",
                     pkt.len, start_off, ring_size, wrapped ? 1 : 0, picture ? 1 : 0,
-                    pkt.flag, pkt.len > 4 ? dst[4] : 0);
+                    pkt.flag);
             logged_au++;
             if (wrapped) {
                 logged_wrap++;
             }
-        }
-        if (poison && !dumped_poison) {
-            FILE *dump = fopen("/var/tmp/onekvm/wrap-au.bin", "wb");
-
-            if (dump) {
-                (void)fwrite(dst, 1, pkt.len, dump);
-                (void)fclose(dump);
-            }
-            dumped_poison = 1;
         }
         pthread_mutex_lock(&enc->mutex);
         /* Drop leftovers only while VEPU has no submitted frame. After IN_FRM,
