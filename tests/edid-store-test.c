@@ -9,7 +9,6 @@
 
 #include "edid_store.h"
 
-static char root[64];
 static char factory_path[PATH_MAX];
 static char saved_dir[PATH_MAX];
 static char saved_path[PATH_MAX];
@@ -41,8 +40,11 @@ int main(void)
     uint8_t buffer[256];
     uint8_t rk_default[256];
 
-    strcpy(root, "/tmp/edid-store-test.XXXXXX");
-    assert(mkdtemp(root) != NULL);
+    char root[] = "edid-store-test.XXXXXX";
+    if (mkdtemp(root) == NULL) {
+        perror("mkdtemp");
+        return EXIT_FAILURE;
+    }
     snprintf(factory_path, sizeof(factory_path), "%s/factory.edid.bin", root);
     snprintf(saved_dir, sizeof(saved_dir), "%s/state", root);
     snprintf(saved_path, sizeof(saved_path), "%s/state/edid.bin", root);

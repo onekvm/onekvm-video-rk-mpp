@@ -178,4 +178,12 @@ if(BUILD_TESTING)
     target_compile_definitions(edid-store-test PRIVATE _GNU_SOURCE)
     onekvm_enable_warnings(edid-store-test)
     add_test(NAME edid-store COMMAND edid-store-test)
+
+    # These tests use assert() for both fixture setup and result checks.
+    # Keep those calls in optimized builds without changing the shared library.
+    foreach(target au-queue-test scale-recovery-test packet-backpressure-test
+                   snapshot-test source-reset-test rga-dma-test rga-display-release-test
+                   rate-update-test no-signal-test display-csc-test edid-store-test)
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    endforeach()
 endif()
