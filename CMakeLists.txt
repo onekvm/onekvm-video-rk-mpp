@@ -99,6 +99,15 @@ if(BUILD_TESTING)
     target_link_libraries(au-queue-test PRIVATE Threads::Threads)
     add_test(NAME au-queue COMMAND au-queue-test)
 
+    add_executable(capture-lifecycle-test tests/capture-lifecycle-test.c src/rga_scale.c
+        src/no_signal.c src/snapshot.c src/edid_store.c)
+    target_include_directories(capture-lifecycle-test PRIVATE include src)
+    target_compile_definitions(capture-lifecycle-test PRIVATE _GNU_SOURCE)
+    onekvm_enable_warnings(capture-lifecycle-test)
+    target_link_libraries(capture-lifecycle-test PRIVATE Threads::Threads)
+    add_test(NAME capture-lifecycle COMMAND capture-lifecycle-test)
+    set_tests_properties(capture-lifecycle PROPERTIES TIMEOUT 30)
+
     add_executable(scale-recovery-test tests/scale-recovery-test.c src/no_signal.c)
     target_include_directories(scale-recovery-test PRIVATE include src)
     target_compile_definitions(scale-recovery-test PRIVATE _GNU_SOURCE)
@@ -181,7 +190,8 @@ if(BUILD_TESTING)
 
     # These tests use assert() for both fixture setup and result checks.
     # Keep those calls in optimized builds without changing the shared library.
-    foreach(target au-queue-test scale-recovery-test packet-backpressure-test
+    foreach(target au-queue-test capture-lifecycle-test scale-recovery-test
+                   packet-backpressure-test
                    snapshot-test source-reset-test rga-dma-test rga-display-release-test
                    rate-update-test no-signal-test display-csc-test edid-store-test)
         target_compile_options(${target} PRIVATE -UNDEBUG)
