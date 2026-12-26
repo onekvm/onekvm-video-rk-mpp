@@ -75,6 +75,22 @@ install(FILES include/onekvm/video_backend_v1.h
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/onekvm")
 
 if(BUILD_TESTING)
+    foreach(target crypto-capability-test crypto-capability-rockit-test)
+        add_executable(${target} tests/crypto-capability-test.c)
+        target_include_directories(${target} PRIVATE include)
+        target_compile_definitions(${target} PRIVATE _GNU_SOURCE)
+        target_link_libraries(${target} PRIVATE Threads::Threads)
+        onekvm_enable_warnings(${target})
+    endforeach()
+    # The crypto backend has no link-time dependency on the vendor video library.
+    target_compile_definitions(crypto-capability-rockit-test PRIVATE ONEKVM_HAVE_ROCKIT)
+    add_test(NAME crypto-capability-rockit COMMAND crypto-capability-rockit-test default)
+    foreach(case default auto off unknown board soc truncated extra-string no-dt
+                 old-driver no-tls-errors no-tx-errors partial malformed empty negative
+                 too-long open close concurrent)
+        add_test(NAME crypto-capability-${case} COMMAND crypto-capability-test ${case})
+    endforeach()
+
     add_executable(au-queue-test tests/au-queue-test.c src/v4l2_mplane.c
         src/rga_scale.c src/no_signal.c src/snapshot.c src/edid_store.c)
     target_include_directories(au-queue-test PRIVATE include src)
@@ -162,4 +178,12 @@ if(BUILD_TESTING)
     target_compile_definitions(edid-store-test PRIVATE _GNU_SOURCE)
     onekvm_enable_warnings(edid-store-test)
     add_test(NAME edid-store COMMAND edid-store-test)
+
+    # These tests use assert() for both fixture setup and result checks.
+    # Keep those calls in optimized builds without changing the shared library.
+    foreach(target au-queue-test scale-recovery-test packet-backpressure-test
+                   snapshot-test source-reset-test rga-dma-test rga-display-release-test
+                   rate-update-test no-signal-test display-csc-test edid-store-test)
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+    endforeach()
 endif()

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -287,7 +288,8 @@ static void session_destroy(void *opaque)
     free(session);
 }
 
-static const struct onekvm_crypto_backend_v1 k_backend = {
+static pthread_once_t backend_once = PTHREAD_ONCE_INIT;
+static struct onekvm_crypto_backend_v1 k_backend = {
     .struct_size = sizeof(struct onekvm_crypto_backend_v1),
     .abi_version = ONEKVM_CRYPTO_BACKEND_ABI_V1,
     .driver_id = "rk-mpp",
@@ -303,6 +305,66 @@ static const struct onekvm_crypto_backend_v1 k_backend = {
     .session_destroy = session_destroy,
 };
 
+#ifndef ONEKVM_HAVE_ROCKIT
+/* Reject truncation as well as short reads. Leave one byte for the EOF
+ * check so an extra compatible string cannot pass as the tested board. */
+static size_t read_attribute(const char *path, char *buf, size_t capacity)
+{
+    FILE *file = fopen(path, "re");
+    if (file == NULL) {
+        return 0;
+    }
+    size_t size = fread(buf, 1, capacity, file);
+    bool complete = feof(file) && !ferror(file);
+    return fclose(file) == 0 && complete ? size : 0;
+}
+
+static bool has_counter(const char *path)
+{
+    char buf[22]; /* Up to 20 decimal digits, newline and EOF check. */
+    size_t size = read_attribute(path, buf, sizeof(buf));
+    if (size < 2 || buf[size - 1] != '\n') {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < size; ++i) {
+        if (buf[i] < '0' || buf[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool supports_h265_concurrency(void)
+{
+    const char *policy = getenv("ONEKVM_RK_MPP_H265_CE");
+    if (policy != NULL && strcmp(policy, "auto") != 0) {
+        return false;
+    }
+    /* Device-tree compatible is an ordered, NUL-terminated string list. */
+    static const char board[] = "luckfox,pico-kvm\0luckfox,pico\0rockchip,rv1106";
+    char value[sizeof(board) + 1];
+    if (read_attribute("/proc/device-tree/compatible", value, sizeof(value)) != sizeof(board)
+        || memcmp(value, board, sizeof(board)) != 0) {
+        return false;
+    }
+    /* Identify the CE driver generation tested alongside KMPP and kTLS.
+     * The counter values themselves never change the policy mid-stream. */
+    return has_counter("/sys/class/misc/onekvm-crypto-offload/ktls_cached_calls")
+        && has_counter("/sys/class/misc/onekvm-crypto-offload/ktls_errors")
+        && has_counter("/sys/class/misc/onekvm-crypto-offload/tx_errors")
+        && probe(NULL, 0) == 0;
+}
+#endif
+
+static void configure_backend(void)
+{
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (supports_h265_concurrency()) {
+        k_backend.features |= ONEKVM_CRYPTO_FEATURE_CONCURRENT_H265_VIDEO;
+    }
+#endif
+}
+
 ONEKVM_CRYPTO_EXPORT int32_t onekvm_crypto_backend_query(uint32_t requested_abi,
                                                          const void **backend_api)
 {
@@ -312,6 +374,10 @@ ONEKVM_CRYPTO_EXPORT int32_t onekvm_crypto_backend_query(uint32_t requested_abi,
     *backend_api = NULL;
     if (requested_abi != ONEKVM_CRYPTO_BACKEND_ABI_V1) {
         return -EINVAL;
+    }
+    int err = pthread_once(&backend_once, configure_backend);
+    if (err != 0) {
+        return -err;
     }
     *backend_api = &k_backend;
     return 0;
