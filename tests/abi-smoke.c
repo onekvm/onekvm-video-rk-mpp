@@ -126,6 +126,34 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    {
+        struct onekvm_video_encoder_resources_v1 res = {.struct_size = sizeof(res)};
+        struct onekvm_video_packet_v1 packet = {.struct_size = sizeof(packet)};
+        void *jpeg = NULL;
+        void *second = NULL;
+
+        encoder_config.codec = ONEKVM_VIDEO_CODEC_MJPEG;
+        if (api->encoder_create(&encoder_config, &jpeg, error, sizeof(error)) != 0 ||
+            api->encoder_codec(jpeg) != ONEKVM_VIDEO_CODEC_MJPEG ||
+            api->encoder_create(&encoder_config, &second, error, sizeof(error)) != ONEKVM_VIDEO_RESOURCE_BUSY ||
+            second != NULL || api->encoder_resources(&res, error, sizeof(error)) != 0 ||
+            res.active_jpeg != 1 || res.active_h26x != 1 || res.policy_jpeg_capacity != 1 ||
+            api->encoder_bind_source(jpeg, source, error, sizeof(error)) != 0 ||
+            api->encoder_set_quality(jpeg, 0.7, error, sizeof(error)) != 0 ||
+            api->encoder_read_packet(jpeg, &packet, error, sizeof(error)) != 0 ||
+            packet.codec != ONEKVM_VIDEO_CODEC_MJPEG || packet.data_size || packet.data ||
+            api->encoder_unbind_source(jpeg, error, sizeof(error)) != 0) {
+            fail("secondary MJPEG", error);
+            return 1;
+        }
+        api->encoder_release_packet(jpeg);
+        api->encoder_destroy(jpeg);
+        if (api->encoder_resources(&res, error, sizeof(error)) != 0 || res.active_jpeg ||
+            res.active_h26x != 1) {
+            fail("encoder_resources", "MJPEG reader changed primary ownership");
+            return 1;
+        }
+    }
     api->source_destroy(source);
     api->encoder_destroy(encoder);
     dlclose(library);
