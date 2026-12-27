@@ -117,7 +117,6 @@ struct rk_encoder {
     atomic_bool drain_stop;
     int capture_wake;
     int drain_wake;
-    bool drain_pause;
     bool skip_au;
     bool have_au;
     bool slab_wait;
@@ -313,7 +312,6 @@ static void latency_submit_complete_locked(struct rk_encoder *enc, uint64_t now)
     enc->submit_head = (enc->submit_head + 1u) % RK_MAX_INFLIGHT;
     enc->submit_n--;
 }
-#endif
 
 /* `now` is taken before the capture loop locks the encoder. A read that
  * started in between is newer than `now` and means the reader is active;
@@ -333,6 +331,7 @@ static void queue_flush_locked(struct rk_encoder *enc)
     enc->await_key = true;
     enc->force_keyframe = true;
 }
+#endif
 
 /* Overflow: drop the oldest AU and every queued AU after it up to the next
  * keyframe. Dropping one P-frame alone breaks every later reference until
@@ -464,8 +463,8 @@ static bool au_is_keyframe(const uint8_t *data, size_t size)
     return au_scan_nal(data, size, &saw_start, false);
 }
 
-/* Count coded slices only. SPS/PPS-only packets must not advance au_done or
- * we QBUF a CIF slot VEPU is still reading. No start codes: one AU / frame. */
+/* Classify packets for diagnostics only. Every delivered AU still counts
+ * towards completion, including packets without a recognized slice. */
 static bool au_is_picture(const uint8_t *data, size_t size)
 {
     bool saw_start;
@@ -502,7 +501,6 @@ static int kmpp_drain_packets(struct rk_encoder *enc, int timeout_ms)
     static unsigned logged_fail;
     static unsigned logged_au;
     static unsigned logged_wrap;
-    static int dumped_poison;
 
     if (enc->vcodec_fd < 0 || enc->stream_cap == 0) {
         return 0;
@@ -528,7 +526,6 @@ static int kmpp_drain_packets(struct rk_encoder *enc, int timeout_ms)
         bool drop;
         bool picture;
         bool wrapped;
-        bool poison;
         uint64_t encoded_ns;
 
         pthread_mutex_lock(&enc->mutex);
@@ -575,31 +572,21 @@ static int kmpp_drain_packets(struct rk_encoder *enc, int timeout_ms)
         wrapped = ring_size != 0 &&
                   (uint64_t)start_off + (uint64_t)pkt.len > (uint64_t)ring_size;
         picture = au_is_picture(dst, pkt.len);
-        poison = !picture;
         if (logged_au < 8 || (wrapped && logged_wrap < 8) || pkt.len > 40000u) {
             fprintf(stderr,
-                    "rk-mpp: au len=%u off=%u ring=%u wrap=%d pic=%d flag=0x%x nal=%02x\n",
+                    "rk-mpp: au len=%u off=%u ring=%u wrap=%d pic=%d flag=0x%x\n",
                     pkt.len, start_off, ring_size, wrapped ? 1 : 0, picture ? 1 : 0,
-                    pkt.flag, pkt.len > 4 ? dst[4] : 0);
+                    pkt.flag);
             logged_au++;
             if (wrapped) {
                 logged_wrap++;
             }
         }
-        if (poison && !dumped_poison) {
-            FILE *dump = fopen("/var/tmp/onekvm/wrap-au.bin", "wb");
-
-            if (dump) {
-                (void)fwrite(dst, 1, pkt.len, dump);
-                (void)fclose(dump);
-            }
-            dumped_poison = 1;
-        }
         pthread_mutex_lock(&enc->mutex);
         /* Drop leftovers only while VEPU has no submitted frame. After IN_FRM,
          * keep the AU even if skip_au is still set — discarding that IDR
          * freezes Chrome at 0 FPS until the next GOP. */
-        drop = enc->drain_pause || (enc->skip_au && enc->in_flight == 0);
+        drop = enc->skip_au && enc->in_flight == 0;
         if (drop) {
             au_slab_release_locked(enc, slab);
             pthread_mutex_unlock(&enc->mutex);
@@ -655,6 +642,7 @@ static int kmpp_alloc_dma(int vcodec_fd, uint32_t size)
 
     memset(&alloc, 0, sizeof(alloc));
     alloc.size = size;
+    alloc.fd = -1;
     if (kmpp_ioctl(vcodec_fd, KMPP_VCODEC_CHAN_ONEKVM_ALLOC_DMA, 0, &alloc,
                    (uint32_t)sizeof(alloc)) != 0 ||
         alloc.fd < 0) {
@@ -914,7 +902,7 @@ static void capture_wait_au(struct rk_encoder *enc, unsigned released)
     pthread_mutex_unlock(&enc->mutex);
 }
 
-static void capture_reset_inflight(struct rk_encoder *enc, struct rk_cif_hold *hold)
+static void capture_reset_inflight(struct rk_encoder *enc)
 {
     pthread_mutex_lock(&enc->mutex);
     /* A stopped CIF can leave one or more old AUs in the output queue. Drop
@@ -927,16 +915,12 @@ static void capture_reset_inflight(struct rk_encoder *enc, struct rk_cif_hold *h
     enc->skip_au = true;
     latency_submit_reset_locked(enc);
     pthread_mutex_unlock(&enc->mutex);
-    if (hold != NULL) {
-        hold->pend_head = 0;
-        hold->pend_n = 0;
-        hold->released = 0;
-    }
 }
 
-static void capture_wait_vepu_idle(struct rk_encoder *enc)
+static bool capture_wait_vepu_idle(struct rk_encoder *enc)
 {
     struct timespec deadline;
+    bool idle;
 
     pthread_mutex_lock(&enc->mutex);
     if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
@@ -951,7 +935,9 @@ static void capture_wait_vepu_idle(struct rk_encoder *enc)
             }
         }
     }
+    idle = enc->in_flight == 0;
     pthread_mutex_unlock(&enc->mutex);
+    return idle;
 }
 
 static uint32_t kmpp_fmt_from_fourcc(uint32_t fourcc)
@@ -1225,19 +1211,24 @@ static void kmpp_drain_stop(struct rk_encoder *enc)
     atomic_store(&enc->drain_stop, false);
 }
 
-static void kmpp_drain_start(struct rk_encoder *enc)
+static bool kmpp_drain_start(struct rk_encoder *enc)
 {
-    pthread_mutex_lock(&enc->mutex);
-    enc->drain_pause = false;
-    pthread_mutex_unlock(&enc->mutex);
-    atomic_store(&enc->drain_stop, false);
-    if (enc->vcodec_fd >= 0 && !enc->drain_started) {
-        if (pthread_create(&enc->drain_thread, NULL, kmpp_drain_thread, enc) == 0) {
-            enc->drain_started = true;
-        } else {
-            fprintf(stderr, "rk-mpp: drain thread failed errno=%d\n", errno);
-        }
+    int err;
+
+    if (enc->stop || enc->vcodec_fd < 0) {
+        return false;
     }
+    if (enc->drain_started) {
+        return true;
+    }
+    atomic_store(&enc->drain_stop, false);
+    err = pthread_create(&enc->drain_thread, NULL, kmpp_drain_thread, enc);
+    if (err != 0) {
+        fprintf(stderr, "rk-mpp: drain thread failed errno=%d\n", err);
+        return false;
+    }
+    enc->drain_started = true;
+    return true;
 }
 
 static void dma_buf_sync(int fd, uint64_t flags)
@@ -1275,7 +1266,7 @@ static int ns_open(struct rk_encoder *enc, int width, int height)
     void *map;
 
     kmpp_drain_stop(enc);
-    capture_reset_inflight(enc, NULL);
+    capture_reset_inflight(enc);
     kmpp_close_encoder(enc);
     if (kmpp_open_encoder(enc, width, height, RK_NS_FPS, V4L2_PIX_FMT_NV12, stride, true) != 0) {
         fprintf(stderr, "rk-mpp: no-signal encoder %dx%d failed errno=%d\n", width, height,
@@ -1297,7 +1288,10 @@ static int ns_open(struct rk_encoder *enc, int width, int height)
     enc->ns_stride = stride;
     enc->ns_channel = true;
     enc->ns_drawn = false;
-    kmpp_drain_start(enc);
+    if (!kmpp_drain_start(enc)) {
+        kmpp_close_encoder(enc);
+        return -1;
+    }
     return 0;
 }
 
@@ -1419,25 +1413,12 @@ static void ns_until_stop(struct rk_encoder *enc, int width, int height)
     kmpp_close_encoder(enc);
 }
 
-/* Stop feeding the no-signal channel but keep it open: capture_restart_stream
- * then reopens VEPU for capture, or restarts the drain if capture fails. */
-static void ns_park(struct rk_encoder *enc)
-{
-    if (enc->ns_channel) {
-        kmpp_drain_stop(enc);
-        capture_reset_inflight(enc, NULL);
-        pthread_mutex_lock(&enc->mutex);
-        enc->drain_pause = true;
-        pthread_mutex_unlock(&enc->mutex);
-    }
-}
-
 /* Capture takes over VEPU from the no-signal channel. */
 static void ns_close(struct rk_encoder *enc)
 {
     if (enc->ns_channel) {
         kmpp_drain_stop(enc);
-        capture_reset_inflight(enc, NULL);
+        capture_reset_inflight(enc);
         kmpp_close_encoder(enc);
     }
 }
@@ -1525,7 +1506,11 @@ static int venc_create(struct rk_encoder *enc, int width, int height, int fps)
     }
     memset(&recv, 0, sizeof(recv));
     recv.s32RecvPicNum = -1;
-    return RK_MPI_VENC_StartRecvFrame(enc->venc_chn, &recv);
+    ret = RK_MPI_VENC_StartRecvFrame(enc->venc_chn, &recv);
+    if (ret != RK_SUCCESS) {
+        RK_MPI_VENC_DestroyChn(enc->venc_chn);
+    }
+    return ret;
 }
 
 static void *venc_reader(void *arg)
@@ -1593,25 +1578,100 @@ static bool capture_s_fmt(int fd, int32_t width, int32_t height, uint32_t first,
     return xioctl(fd, VIDIOC_S_FMT, fmt) == 0;
 }
 
+/* A successful REQBUFS owns the queue even before the first QBUF or
+ * STREAMON. Keep its memory type until that ownership has been returned. */
+struct capture_queue {
+    uint32_t memory;
+    unsigned count;
+    bool streaming;
 #ifndef ONEKVM_HAVE_ROCKIT
-static int capture_reqbufs(int fd, uint32_t mem, unsigned count)
-{
-    struct v4l2_requestbuffers req;
+    int fds[ONEKVM_RK_MPP_BUFFER_COUNT];
+    void *maps[ONEKVM_RK_MPP_BUFFER_COUNT];
+    size_t map_lens[ONEKVM_RK_MPP_BUFFER_COUNT];
+    uint32_t plane_len;
+#endif
+};
 
-    memset(&req, 0, sizeof(req));
-    req.count = count;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    req.memory = mem;
+static void capture_close(struct rk_encoder *enc)
+{
+    if (enc->capture_fd >= 0) {
+        close(enc->capture_fd);
+        enc->capture_fd = -1;
+    }
+}
+
+static int capture_reqbufs(int fd, struct capture_queue *queue, unsigned count)
+{
+    struct v4l2_requestbuffers req = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+        .memory = queue->memory,
+        .count = count,
+    };
+
     if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
         return -1;
     }
-    return (int)req.count;
+    queue->count = req.count;
+    return 0;
 }
 
-static int capture_qbuf_all(void *source, int fd, uint32_t mem, const int *dma_fds, uint32_t plane_len,
-                            unsigned queued, struct rk_cif_hold *hold)
+static bool capture_streamon(struct rk_encoder *enc, struct capture_queue *queue)
 {
-    return capture_prime_cif(source, fd, mem, dma_fds, plane_len, queued, hold);
+    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+
+    if (enc->stop || xioctl(enc->capture_fd, VIDIOC_STREAMON, &type) != 0) {
+        return false;
+    }
+    queue->streaming = true;
+    return true;
+}
+
+#ifndef ONEKVM_HAVE_ROCKIT
+static void capture_drop_dma(struct capture_queue *queue)
+{
+    display_unmap(queue->maps, queue->map_lens, ONEKVM_RK_MPP_BUFFER_COUNT);
+    kmpp_close_fds(queue->fds, ONEKVM_RK_MPP_BUFFER_COUNT);
+    queue->plane_len = 0;
+}
+#endif
+
+/* Never try to reconfigure a file whose ownership is uncertain. The
+ * final close also cancels slots queued before an unsuccessful STREAMON. */
+static bool capture_streamoff(struct rk_encoder *enc, struct capture_queue *queue)
+{
+    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+
+    if (!queue->streaming) {
+        return true;
+    }
+    queue->streaming = false;
+    if (xioctl(enc->capture_fd, VIDIOC_STREAMOFF, &type) == 0) {
+        return true;
+    }
+    fprintf(stderr, "rk-mpp: STREAMOFF failed errno=%d\n", errno);
+    capture_close(enc);
+    queue->count = 0;
+    return false;
+}
+
+static bool capture_release_queue(struct rk_encoder *enc, struct capture_queue *queue)
+{
+#ifndef ONEKVM_HAVE_ROCKIT
+    /* Drop exported references before freeing their MMAP backing store. */
+    if (queue->memory == V4L2_MEMORY_MMAP) {
+        capture_drop_dma(queue);
+    }
+#endif
+    if (queue->count == 0) {
+        return true;
+    }
+    if (capture_reqbufs(enc->capture_fd, queue, 0) == 0 && queue->count == 0) {
+        return true;
+    }
+    fprintf(stderr, "rk-mpp: REQBUFS(0) mem=%u failed errno=%d\n", queue->memory, errno);
+    capture_close(enc);
+    queue->count = 0;
+    return false;
 }
 
 static bool capture_timing_supported(int32_t width, int32_t height)
@@ -1620,22 +1680,162 @@ static bool capture_timing_supported(int32_t width, int32_t height)
            (width & 1) == 0 && (height & 1) == 0;
 }
 
-static bool capture_restart_done(struct rk_encoder *enc, bool result)
+#ifndef ONEKVM_HAVE_ROCKIT
+/* Ask CIF for its aligned plane length. Prepare a complete pool before
+ * handing any slot to the driver. Thus a partial DMA allocation never
+ * leaves a half-primed queue behind during fallback. Return zero only
+ * when a different memory model can help, negative on other failures. */
+static int capture_prepare_buffers(struct rk_encoder *enc, struct capture_queue *queue)
 {
-    kmpp_drain_start(enc);
-    return result;
+    bool dma = queue->memory == V4L2_MEMORY_DMABUF;
+    unsigned i;
+
+    if (enc->stop) {
+        return -1;
+    }
+    if (capture_reqbufs(enc->capture_fd, queue, ONEKVM_RK_MPP_BUFFER_COUNT) != 0) {
+        return dma && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOMEM) ? 0 : -1;
+    }
+    if (queue->count < RK_CIF_KEEP + RK_MAX_INFLIGHT ||
+        queue->count > ONEKVM_RK_MPP_BUFFER_COUNT) {
+        fprintf(stderr, "rk-mpp: unsupported CIF buffer count %u\n", queue->count);
+        return -1;
+    }
+    for (i = 0; i < queue->count; i++) {
+        struct v4l2_plane plane = {0};
+        struct v4l2_buffer buf = {
+            .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            .memory = queue->memory,
+            .index = i,
+            .length = 1,
+            .m.planes = &plane,
+        };
+
+        if (enc->stop || xioctl(enc->capture_fd, VIDIOC_QUERYBUF, &buf) != 0 || plane.length == 0) {
+            fprintf(stderr, "rk-mpp: QUERYBUF[%u] failed errno=%d\n", i, errno);
+            return -1;
+        }
+        if (i == 0) {
+            /* Reuse our own DMA buffers on relock only if they still fit.
+             * MMAP exports always belong to one specific kernel queue. */
+            if (queue->plane_len && queue->plane_len < plane.length) {
+                capture_drop_dma(queue);
+            }
+            queue->plane_len = plane.length;
+        } else if (plane.length != queue->plane_len) {
+            return -1;
+        }
+        if (dma) {
+            if (queue->fds[i] < 0) {
+                queue->fds[i] = kmpp_alloc_dma_fd(enc, plane.length);
+            }
+            if (queue->fds[i] < 0) {
+                /* Keep two CIF slots and one VEPU input under CMA pressure. */
+                return i >= RK_CIF_KEEP + RK_MAX_INFLIGHT ? (int)i : 0;
+            }
+        } else {
+            struct v4l2_exportbuffer exp = {
+                .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                .index = i,
+                .flags = O_RDWR | O_CLOEXEC,
+                .fd = -1,
+            };
+
+            if (xioctl(enc->capture_fd, VIDIOC_EXPBUF, &exp) != 0 || exp.fd < 0) {
+                fprintf(stderr, "rk-mpp: EXPBUF[%u] failed errno=%d\n", i, errno);
+                return -1;
+            }
+            queue->fds[i] = exp.fd;
+        }
+    }
+    return (int)i;
 }
 
-/* HDMI login/mode change: CIF size-err or SOURCE_CHANGE, then DQ stops.
- * STREAMOFF without STREAMON again left WebRTC frozen. Re-lock timings and
- * reopen the pipe; reopen VEPU only if WxH actually changed. */
-static bool capture_restart_stream(struct rk_encoder *enc, int fd, enum v4l2_buf_type type,
-                                   uint32_t mem, int *dma_fds, unsigned *queued,
-                                   int32_t *width, int32_t *height, int32_t *fps,
-                                   int32_t *encode_fps, uint32_t *fourcc, uint32_t *hor_stride,
-                                   uint32_t *enc_fmt, uint32_t *plane_len, unsigned *skip_dq,
-                                   struct rk_cif_hold *hold, int32_t *src_w, int32_t *src_h)
+static bool capture_start(struct rk_encoder *enc, struct capture_queue *queue,
+                          struct rk_cif_hold *hold)
 {
+    int ready = capture_prepare_buffers(enc, queue);
+
+    if (ready == 0 && !enc->stop) {
+        bool released = capture_release_queue(enc, queue);
+
+        capture_drop_dma(queue);
+        if (!released) {
+            return false;
+        }
+        queue->memory = V4L2_MEMORY_MMAP;
+        fprintf(stderr, "rk-mpp: DMA allocation failed, fallback MMAP\n");
+        ready = capture_prepare_buffers(enc, queue);
+    }
+    if (ready > 0 && !enc->stop &&
+        capture_prime_cif(enc->bound_source, enc->capture_fd, queue->memory, queue->fds,
+                          queue->plane_len, (unsigned)ready, hold) == 0) {
+        display_remap_all(queue->maps, queue->map_lens, queue->fds, (unsigned)ready,
+                          queue->plane_len);
+        if (capture_streamon(enc, queue)) {
+            return true;
+        }
+    }
+    /* A failed QBUF or STREAMON can still leave queued slots. */
+    cif_hold_reset(hold);
+    (void)capture_release_queue(enc, queue);
+    if (queue->memory == V4L2_MEMORY_DMABUF) {
+        capture_drop_dma(queue);
+    }
+    return false;
+}
+
+/* End a capture generation before replacing the queue or detaching its
+ * owner. A timeout is not a completion: stop the old VEPU channel before
+ * reusing any of its DMA inputs. */
+static bool capture_stop(struct rk_encoder *enc, struct capture_queue *queue,
+                         struct rk_cif_hold *hold, bool relock)
+{
+    bool idle;
+    bool released;
+
+    rk_snapshot_quiesce(enc->bound_source);
+    idle = capture_wait_vepu_idle(enc);
+    released = capture_streamoff(enc, queue);
+    kmpp_drain_stop(enc);
+    if (!relock || !idle || !released ||
+        (queue->memory == V4L2_MEMORY_MMAP && enc->scale != NULL)) {
+        kmpp_close_encoder(enc);
+    }
+    capture_reset_inflight(enc);
+    cif_hold_reset(hold);
+    rk_source_release_display(enc->bound_source);
+    if (!capture_release_queue(enc, queue)) {
+        released = false;
+    }
+    if (queue->memory == V4L2_MEMORY_DMABUF && (!released || !relock)) {
+        capture_drop_dma(queue);
+    }
+    return released;
+}
+
+/* A healthy CIF can dequeue forever even when VEPU did not start. Keep
+ * capture stopped in that case so the normal relock timer can retry. */
+static bool capture_start_live(struct rk_encoder *enc, struct capture_queue *queue,
+                               struct rk_cif_hold *hold)
+{
+    if (kmpp_drain_start(enc) && capture_start(enc, queue, hold)) {
+        return true;
+    }
+    kmpp_drain_stop(enc);
+    kmpp_close_encoder(enc);
+    return false;
+}
+
+/* Re-lock timings after a mode change, a stall or a failed start. Reuse
+ * only an idle, compatible VEPU channel with a working scaling path. */
+static bool capture_restart_stream(struct rk_encoder *enc, struct capture_queue *queue,
+                                   struct rk_cif_hold *hold, int32_t *width, int32_t *height,
+                                   int32_t *fps, int32_t *encode_fps, uint32_t *fourcc,
+                                   uint32_t *hor_stride, uint32_t *enc_fmt, unsigned *skip_dq,
+                                   int32_t *src_w, int32_t *src_h)
+{
+    int fd = enc->capture_fd;
     struct v4l2_format fmt;
     int32_t q_w = 0;
     int32_t q_h = 0;
@@ -1646,23 +1846,12 @@ static bool capture_restart_stream(struct rk_encoder *enc, int fd, enum v4l2_buf
     int32_t old_h = *height;
     int32_t old_src_w = *src_w;
     int32_t old_src_h = *src_h;
+    uint32_t old_fourcc = *fourcc;
+    uint32_t old_stride = *hor_stride;
+    int32_t old_encode_fps = *encode_fps;
 
-    rk_snapshot_quiesce(enc->bound_source);
-    capture_wait_vepu_idle(enc);
-    kmpp_drain_stop(enc);
-    pthread_mutex_lock(&enc->mutex);
-    enc->drain_pause = true;
-    queue_flush_locked(enc);
-    enc->have_au = false;
-    enc->au_done = 0;
-    enc->in_flight = 0;
-    enc->skip_au = true;
-    latency_submit_reset_locked(enc);
-    pthread_mutex_unlock(&enc->mutex);
-    if (fd >= 0) {
-        (void)xioctl(fd, VIDIOC_STREAMOFF, &type);
-        /* S_FMT fails with "queue busy" unless REQBUFS has been released. */
-        (void)capture_reqbufs(fd, mem, 0);
+    if (!enc->ns_channel && !capture_stop(enc, queue, hold, true)) {
+        return false;
     }
     /* SOURCE_CHANGE often arrives before TMDS actually drops. STREAMON on
      * the still-cached 1080p lock then sticks CIF in size-err. */
@@ -1706,15 +1895,14 @@ static bool capture_restart_stream(struct rk_encoder *enc, int fd, enum v4l2_buf
             }
             usleep(100000);
         }
-        ns_park(enc);
         if (stable < RK_STABLE_TIMING_SAMPLES) {
             fprintf(stderr, "rk-mpp: restart wait timings failed hdmi=%d %dx%d@%d\n", hdmi, q_w,
                     q_h, q_fps);
-            return capture_restart_done(enc, false);
+            return false;
         }
     }
     if (!hdmi || !capture_timing_supported(q_w, q_h) || enc->stop) {
-        return capture_restart_done(enc, false);
+        return false;
     }
     (void)rk_source_lock_detected_timings(enc->bound_source);
     *src_w = q_w;
@@ -1728,7 +1916,7 @@ static bool capture_restart_stream(struct rk_encoder *enc, int fd, enum v4l2_buf
     (void)rk_source_apply_subdev_format(enc->bound_source, *width, *height);
     if (!capture_s_fmt(fd, *width, *height, capture_preferred_fourcc(), &fmt)) {
         fprintf(stderr, "rk-mpp: restart S_FMT failed errno=%d\n", errno);
-        return capture_restart_done(enc, false);
+        return false;
     }
     *width = (int32_t)fmt.fmt.pix_mp.width;
     *height = (int32_t)fmt.fmt.pix_mp.height;
@@ -1739,80 +1927,28 @@ static bool capture_restart_stream(struct rk_encoder *enc, int fd, enum v4l2_buf
     }
     *enc_fmt = kmpp_fmt_from_fourcc(*fourcc);
     (void)rk_source_apply_subdev_format(enc->bound_source, *width, *height);
-    /* Reopen VEPU on a size change, after a failed open, from the no-signal
+    /* Reopen VEPU on a format change, after a failed open, from the no-signal
      * channel, and when RGA scaling broke so the channel falls back to the
      * native size. */
-    if (*width != old_w || *height != old_h || enc->vcodec_fd < 0 || enc->ns_channel ||
+    ns_close(enc);
+    if (*width != old_w || *height != old_h || *fourcc != old_fourcc ||
+        *hor_stride != old_stride || *encode_fps != old_encode_fps || enc->vcodec_fd < 0 ||
         (enc->scaled && enc->scale == NULL)) {
         usleep(4000);
         kmpp_close_encoder(enc);
         if (kmpp_open_encoder(enc, *width, *height, *encode_fps, *fourcc, *hor_stride, false) != 0) {
             fprintf(stderr, "rk-mpp: restart encoder %dx%d failed errno=%d\n", *width, *height,
                     errno);
-            return capture_restart_done(enc, false);
-        }
-        enc->force_keyframe = true;
-    } else {
-        pthread_mutex_lock(&enc->mutex);
-        enc->force_keyframe = true;
-        pthread_mutex_unlock(&enc->mutex);
-    }
-    {
-        int n = capture_reqbufs(fd, mem, *queued > 0 ? *queued : ONEKVM_RK_MPP_BUFFER_COUNT);
-        struct v4l2_buffer query;
-        struct v4l2_plane plane;
-        uint32_t need;
-
-        if (n < 2) {
-            fprintf(stderr, "rk-mpp: restart REQBUFS failed errno=%d\n", errno);
-            return capture_restart_done(enc, false);
-        }
-        *queued = (unsigned)n;
-        memset(&query, 0, sizeof(query));
-        memset(&plane, 0, sizeof(plane));
-        query.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        query.memory = mem;
-        query.m.planes = &plane;
-        query.length = 1;
-        if (xioctl(fd, VIDIOC_QUERYBUF, &query) != 0 || plane.length == 0) {
-            fprintf(stderr, "rk-mpp: restart QUERYBUF failed errno=%d\n", errno);
-            return capture_restart_done(enc, false);
-        }
-        /* CIF rounds the allocation height up independently of S_FMT.
-         * Its QUERYBUF length can exceed sizeimage (1080p: 4177920 vs
-         * 4147200), especially when returning from a smaller BIOS mode. */
-        need = plane.length;
-        if (need > *plane_len) {
-            if (mem == V4L2_MEMORY_DMABUF) {
-                unsigned i;
-
-                kmpp_close_fds(dma_fds, ONEKVM_RK_MPP_BUFFER_COUNT);
-                for (i = 0; i < *queued; i++) {
-                    int dma_fd = kmpp_alloc_dma_fd(enc, need);
-
-                    if (dma_fd < 0) {
-                        fprintf(stderr, "rk-mpp: restart ALLOC_DMA[%u] len=%u errno=%d\n", i,
-                                need, errno);
-                        return capture_restart_done(enc, false);
-                    }
-                    dma_fds[i] = dma_fd;
-                }
-            }
-            *plane_len = need;
+            return false;
         }
     }
-    if (capture_qbuf_all(enc->bound_source, fd, mem, dma_fds, *plane_len, *queued, hold) != 0) {
-        fprintf(stderr, "rk-mpp: restart QBUF failed errno=%d\n", errno);
-        return capture_restart_done(enc, false);
-    }
-    if (xioctl(fd, VIDIOC_STREAMON, &type) != 0) {
-        fprintf(stderr, "rk-mpp: restart STREAMON failed errno=%d\n", errno);
-        return capture_restart_done(enc, false);
+    if (!capture_start_live(enc, queue, hold)) {
+        return false;
     }
     *skip_dq = 2;
     fprintf(stderr, "rk-mpp: capture restart %dx%d@%d (was %dx%d)\n", *width, *height, *fps, old_w,
             old_h);
-    return capture_restart_done(enc, true);
+    return true;
 }
 #endif
 
@@ -1821,28 +1957,22 @@ static void *capture_drain_run(void *arg)
     struct rk_encoder *enc = arg;
     const char *device;
     int fd = -1;
-    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    struct capture_queue queue = {.memory = V4L2_MEMORY_DMABUF};
     struct v4l2_format fmt;
-    struct v4l2_requestbuffers req;
     struct v4l2_buffer buf;
     struct v4l2_plane planes[ONEKVM_RK_MPP_BUFFER_COUNT];
     unsigned i;
     int32_t width = 1920;
     int32_t height = 1080;
+#ifndef ONEKVM_HAVE_ROCKIT
     /* The detected timing size; the bridge may round the format width down. */
     int32_t src_w = 0;
     int32_t src_h = 0;
-    int32_t fps = 60;
     int32_t encode_fps = 30;
+#endif
+    int32_t fps = 60;
     uint32_t fourcc = V4L2_PIX_FMT_YUYV;
     uint32_t hor_stride = 0;
-#ifndef ONEKVM_HAVE_ROCKIT
-    int dma_fds[ONEKVM_RK_MPP_BUFFER_COUNT];
-    void *dma_maps[ONEKVM_RK_MPP_BUFFER_COUNT];
-    size_t dma_map_lens[ONEKVM_RK_MPP_BUFFER_COUNT];
-    bool use_dmabuf = false;
-    uint32_t dma_plane_len = 0;
-#endif
 
     device = rk_source_device(enc->bound_source);
     /* Wait for QUERY_DV_TIMINGS. STREAMON at CIF's 640x480 default while HDMI
@@ -1859,8 +1989,10 @@ static void *capture_drain_run(void *arg)
             if (hdmi && capture_timing_supported(q_w, q_h)) {
                 width = q_w;
                 height = q_h;
+#ifndef ONEKVM_HAVE_ROCKIT
                 src_w = q_w;
                 src_h = q_h;
+#endif
                 if (q_fps > 0) {
                     fps = q_fps;
                 }
@@ -1881,21 +2013,12 @@ static void *capture_drain_run(void *arg)
         height = 1080;
     }
 
-#ifdef ONEKVM_HAVE_ROCKIT
-    if (!enc->sys_inited) {
-        if (RK_MPI_SYS_Init() == RK_SUCCESS) {
-            enc->sys_inited = true;
-        }
-    }
-    if (enc->sys_inited && venc_create(enc, width, height, fps) == RK_SUCCESS) {
-        enc->venc_started = true;
-        enc->stop = false;
-        if (pthread_create(&enc->venc_thread, NULL, venc_reader, enc) != 0) {
-            enc->venc_started = false;
-        }
-    }
+    if (enc->stop) {
+#ifndef ONEKVM_HAVE_ROCKIT
+        ns_close(enc);
 #endif
-
+        return NULL;
+    }
     fd = open(device, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
 #ifndef ONEKVM_HAVE_ROCKIT
@@ -1906,8 +2029,7 @@ static void *capture_drain_run(void *arg)
     enc->capture_fd = fd;
     (void)rk_source_apply_subdev_format(enc->bound_source, width, height);
     if (!capture_s_fmt(fd, width, height, capture_preferred_fourcc(), &fmt)) {
-        close(fd);
-        enc->capture_fd = -1;
+        capture_close(enc);
 #ifndef ONEKVM_HAVE_ROCKIT
         ns_until_stop(enc, width, height);
 #endif
@@ -1931,56 +2053,30 @@ static void *capture_drain_run(void *arg)
         hor_stride = fourcc == V4L2_PIX_FMT_NV16 ? (uint32_t)width : (uint32_t)width * 2u;
     }
     (void)rk_source_apply_subdev_format(enc->bound_source, width, height);
-    memset(&req, 0, sizeof(req));
-    req.count = ONEKVM_RK_MPP_BUFFER_COUNT;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 #ifdef ONEKVM_HAVE_ROCKIT
-    req.memory = V4L2_MEMORY_DMABUF;
-#else
-    for (i = 0; i < ONEKVM_RK_MPP_BUFFER_COUNT; i++) {
-        dma_fds[i] = -1;
+    if (!enc->sys_inited && RK_MPI_SYS_Init() == RK_SUCCESS) {
+        enc->sys_inited = true;
     }
-    encode_fps = onekvm_encode_fps(fps, height);
-    ns_close(enc);
-    if (kmpp_open_encoder(enc, width, height, encode_fps, fourcc, hor_stride, false) != 0) {
-        fprintf(stderr, "rk-mpp: kmpp_open_encoder failed errno=%d\n", errno);
-        req.memory = V4L2_MEMORY_MMAP;
-    } else {
-        req.memory = V4L2_MEMORY_DMABUF;
-    }
-#endif
-    {
-        int req_ok = xioctl(fd, VIDIOC_REQBUFS, &req);
-#ifndef ONEKVM_HAVE_ROCKIT
-        if (req_ok < 0 && req.memory == V4L2_MEMORY_DMABUF) {
-            memset(&req, 0, sizeof(req));
-            req.count = ONEKVM_RK_MPP_BUFFER_COUNT;
-            req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-            req.memory = V4L2_MEMORY_MMAP;
-            req_ok = xioctl(fd, VIDIOC_REQBUFS, &req);
+    if (enc->sys_inited && venc_create(enc, width, height, fps) == RK_SUCCESS) {
+        pthread_mutex_lock(&enc->mutex);
+        if (!enc->stop && pthread_create(&enc->venc_thread, NULL, venc_reader, enc) == 0) {
+            enc->venc_started = true;
+        } else {
+            RK_MPI_VENC_StopRecvFrame(enc->venc_chn);
+            RK_MPI_VENC_DestroyChn(enc->venc_chn);
         }
-        use_dmabuf = req.memory == V4L2_MEMORY_DMABUF;
-#endif
-        if (req_ok < 0) {
-#ifndef ONEKVM_HAVE_ROCKIT
-            kmpp_close_encoder(enc);
-            kmpp_close_fds(dma_fds, ONEKVM_RK_MPP_BUFFER_COUNT);
-#endif
-            close(fd);
-            enc->capture_fd = -1;
-#ifndef ONEKVM_HAVE_ROCKIT
-            ns_until_stop(enc, width, height);
-#endif
-            return NULL;
-        }
+        pthread_mutex_unlock(&enc->mutex);
     }
-
-#ifdef ONEKVM_HAVE_ROCKIT
     {
         MB_POOL pool = MB_INVALID_POOLID;
         MB_POOL_CONFIG_S cfg;
-        MB_BLK blks[ONEKVM_RK_MPP_BUFFER_COUNT];
+        MB_BLK blks[ONEKVM_RK_MPP_BUFFER_COUNT] = {0};
 
+        if (!enc->venc_started || enc->stop ||
+            capture_reqbufs(fd, &queue, ONEKVM_RK_MPP_BUFFER_COUNT) != 0 ||
+            queue.count < RK_CIF_KEEP || queue.count > ONEKVM_RK_MPP_BUFFER_COUNT) {
+            goto rockit_done;
+        }
         memset(&cfg, 0, sizeof(cfg));
         cfg.u64MBSize = 1920ull * 1080ull * 3u;
         cfg.u32MBCnt = ONEKVM_RK_MPP_BUFFER_COUNT;
@@ -1988,32 +2084,32 @@ static void *capture_drain_run(void *arg)
         cfg.bPreAlloc = RK_TRUE;
         pool = RK_MPI_MB_CreatePool(&cfg);
         if (pool == MB_INVALID_POOLID) {
-            close(fd);
-            enc->capture_fd = -1;
-            return NULL;
+            goto rockit_done;
         }
-        memset(blks, 0, sizeof(blks));
-        for (i = 0; i < req.count && i < ONEKVM_RK_MPP_BUFFER_COUNT; i++) {
+        for (i = 0; i < queue.count && !enc->stop; i++) {
             memset(&buf, 0, sizeof(buf));
             memset(&planes[i], 0, sizeof(planes[i]));
             buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-            buf.memory = V4L2_MEMORY_DMABUF;
+            buf.memory = queue.memory;
             buf.index = i;
             buf.m.planes = &planes[i];
             buf.length = 1;
-            if (xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
-                break;
+            if (xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0 || planes[i].length == 0 ||
+                planes[i].length > cfg.u64MBSize) {
+                goto rockit_done;
             }
             blks[i] = RK_MPI_MB_GetMB(pool, planes[i].length, RK_TRUE);
             if (blks[i] == RK_NULL) {
-                break;
+                goto rockit_done;
             }
             planes[i].m.fd = RK_MPI_MB_Handle2Fd(blks[i]);
-            if (xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
-                break;
+            buf.length = 1;
+            buf.m.planes = &planes[i];
+            if (planes[i].m.fd < 0 || xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
+                goto rockit_done;
             }
         }
-        if (xioctl(fd, VIDIOC_STREAMON, &type) == 0) {
+        if (capture_streamon(enc, &queue)) {
             VIDEO_FRAME_INFO_S frame;
             memset(&frame, 0, sizeof(frame));
             frame.stVFrame.u32Width = (RK_U32)width;
@@ -2036,146 +2132,74 @@ static void *capture_drain_run(void *arg)
                 if (xioctl(fd, VIDIOC_DQBUF, &buf) < 0) {
                     break;
                 }
+                pthread_mutex_lock(&enc->mutex);
                 if (enc->force_keyframe && enc->venc_started) {
                     RK_MPI_VENC_RequestIDR(enc->venc_chn, RK_TRUE);
                     enc->force_keyframe = false;
                 }
+                pthread_mutex_unlock(&enc->mutex);
                 frame.stVFrame.pMbBlk = RK_MPI_MMZ_Fd2Handle(planes[0].m.fd);
                 if (enc->venc_started && frame.stVFrame.pMbBlk != RK_NULL) {
                     (void)RK_MPI_VENC_SendFrame(enc->venc_chn, &frame, 2000);
                 }
                 (void)xioctl(fd, VIDIOC_QBUF, &buf);
             }
-            xioctl(fd, VIDIOC_STREAMOFF, &type);
+        }
+    rockit_done:
+        (void)capture_streamoff(enc, &queue);
+        (void)capture_release_queue(enc, &queue);
+        /* Join without the encoder mutex: the reader takes it to publish
+         * an AU. VENC must stop using the blocks before the pool goes away. */
+        pthread_mutex_lock(&enc->mutex);
+        if (enc->venc_started) {
+            enc->venc_started = false;
+            enc->stop = true;
+            pthread_mutex_unlock(&enc->mutex);
+            pthread_join(enc->venc_thread, NULL);
+            RK_MPI_VENC_StopRecvFrame(enc->venc_chn);
+            RK_MPI_VENC_DestroyChn(enc->venc_chn);
+        } else {
+            pthread_mutex_unlock(&enc->mutex);
         }
         for (i = 0; i < ONEKVM_RK_MPP_BUFFER_COUNT; i++) {
             if (blks[i] != RK_NULL) {
                 RK_MPI_MB_ReleaseMB(blks[i]);
             }
         }
-        RK_MPI_MB_DestroyPool(pool);
+        if (pool != MB_INVALID_POOLID) {
+            RK_MPI_MB_DestroyPool(pool);
+        }
     }
 #else
     {
         uint64_t last_signal_ns = 0;
         uint64_t no_signal_since_ns = 0;
         uint64_t last_dbg_ns = 0;
-        bool streaming;
         bool hdmi = false;
         unsigned skip_dq = 2;
         uint32_t enc_fmt = kmpp_fmt_from_fourcc(fourcc);
         uint32_t min_bytes;
-        uint32_t sizeimage = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
-        unsigned queued = 0;
-        bool dmabuf_failed = false;
-        uint32_t mem = use_dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
-        struct rk_cif_hold hold;
+        struct rk_cif_hold hold = {0};
+        int *dma_fds = queue.fds;
+        void **dma_maps = queue.maps;
 
-        cif_hold_reset(&hold);
-        hold.source = enc->bound_source;
+        for (i = 0; i < ONEKVM_RK_MPP_BUFFER_COUNT; i++) {
+            dma_fds[i] = -1;
+        }
+        encode_fps = onekvm_encode_fps(fps, height);
+        ns_close(enc);
+        if (kmpp_open_encoder(enc, width, height, encode_fps, fourcc, hor_stride, false) != 0) {
+            fprintf(stderr, "rk-mpp: kmpp_open_encoder failed errno=%d\n", errno);
+        } else {
+            (void)capture_start_live(enc, &queue, &hold);
+        }
         rk_source_timings(enc->bound_source, NULL, NULL, NULL, &hdmi);
-        display_unmap(dma_maps, dma_map_lens, ONEKVM_RK_MPP_BUFFER_COUNT);
-        memset(dma_maps, 0, sizeof(dma_maps));
-        memset(dma_map_lens, 0, sizeof(dma_map_lens));
-    queue_bufs:
-        queued = 0;
-        dmabuf_failed = false;
-        cif_hold_reset(&hold);
-        hold.source = enc->bound_source;
-        display_unmap(dma_maps, dma_map_lens, ONEKVM_RK_MPP_BUFFER_COUNT);
-        for (i = 0; i < req.count && i < ONEKVM_RK_MPP_BUFFER_COUNT; i++) {
-            memset(&buf, 0, sizeof(buf));
-            memset(&planes[i], 0, sizeof(planes[i]));
-            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-            buf.memory = mem;
-            buf.index = i;
-            buf.m.planes = &planes[i];
-            buf.length = 1;
-            if (xioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
-                fprintf(stderr, "rk-mpp: QUERYBUF[%u] errno=%d\n", i, errno);
-                break;
-            }
-            /* MPLANE: v4l2_buffer.length is nplanes, not bytes. QUERYBUF may
-             * overwrite it with sizeimage; QBUF then copy_from_user EFAULT. */
-            buf.length = 1;
-            buf.m.planes = &planes[i];
-            if (i == 0) {
-                dma_plane_len = planes[i].length;
-                fprintf(stderr,
-                        "rk-mpp: QUERYBUF length=%u sizeimage=%u stride=%u height=%d\n",
-                        dma_plane_len, sizeimage, hor_stride, height);
-            }
-            if (use_dmabuf) {
-                int dma_fd = kmpp_alloc_dma_fd(enc, planes[i].length);
-                if (dma_fd < 0) {
-                    fprintf(stderr, "rk-mpp: ALLOC_DMA[%u] len=%u errno=%d\n", i,
-                            planes[i].length, errno);
-                    if (queued >= 3) {
-                        break;
-                    }
-                    dmabuf_failed = true;
-                    break;
-                }
-                dma_fds[i] = dma_fd;
-                planes[i].m.fd = dma_fd;
-                display_map_fd(dma_maps, dma_map_lens, i, dma_fd, planes[i].length);
-            } else {
-                struct v4l2_exportbuffer exp;
-
-                memset(&exp, 0, sizeof(exp));
-                exp.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-                exp.index = i;
-                exp.plane = 0;
-                exp.flags = O_RDWR | O_CLOEXEC;
-                if (xioctl(fd, VIDIOC_EXPBUF, &exp) == 0) {
-                    dma_fds[i] = exp.fd;
-                    display_map_fd(dma_maps, dma_map_lens, i, exp.fd, planes[i].length);
-                } else {
-                    fprintf(stderr, "rk-mpp: EXPBUF[%u] errno=%d\n", i, errno);
-                }
-            }
-            if (hold.cif_n < RK_CIF_KEEP) {
-                if (xioctl(fd, VIDIOC_QBUF, &buf) < 0) {
-                    fprintf(stderr, "rk-mpp: QBUF[%u] errno=%d mem=%u length=%u fd=%d\n", i, errno,
-                            mem, planes[i].length, planes[i].m.fd);
-                    break;
-                }
-                note_slot_qbuf(hold.qbuf_ns, i);
-                hold.cif_n++;
-            } else {
-                cif_spare_push(&hold, i);
-            }
-            queued++;
-        }
-        if (dmabuf_failed && use_dmabuf) {
-            struct v4l2_requestbuffers free_req;
-
-            display_unmap(dma_maps, dma_map_lens, ONEKVM_RK_MPP_BUFFER_COUNT);
-            kmpp_close_fds(dma_fds, ONEKVM_RK_MPP_BUFFER_COUNT);
-            memset(&free_req, 0, sizeof(free_req));
-            free_req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-            (void)xioctl(fd, VIDIOC_REQBUFS, &free_req);
-            memset(&req, 0, sizeof(req));
-            req.count = ONEKVM_RK_MPP_BUFFER_COUNT;
-            req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-            req.memory = V4L2_MEMORY_MMAP;
-            if (xioctl(fd, VIDIOC_REQBUFS, &req) == 0) {
-                use_dmabuf = false;
-                mem = V4L2_MEMORY_MMAP;
-                fprintf(stderr, "rk-mpp: VEPU dma alloc failed, fallback MMAP\n");
-                goto queue_bufs;
-            }
-        }
-        if (enc->vcodec_fd >= 0 &&
-            pthread_create(&enc->drain_thread, NULL, kmpp_drain_thread, enc) == 0) {
-            enc->drain_started = true;
-        }
-        streaming = hold.cif_n > 0 && xioctl(fd, VIDIOC_STREAMON, &type) == 0;
         fprintf(stderr,
                 "rk-mpp: capture %dx%d@%d enc_fps=%d fourcc=%08x stride=%u vcodec=%d stream=%d "
                 "dma0=%d dmabuf=%d queued=%u cif=%u spare=%u plane=%u\n",
-                width, height, fps, encode_fps, fourcc, hor_stride, enc->vcodec_fd, streaming,
-                dma_fds[0], use_dmabuf, queued, hold.cif_n, hold.spare_n, dma_plane_len);
+                width, height, fps, encode_fps, fourcc, hor_stride, enc->vcodec_fd, queue.streaming,
+                dma_fds[0], queue.memory == V4L2_MEMORY_DMABUF, hold.cif_n + hold.spare_n,
+                hold.cif_n, hold.spare_n, queue.plane_len);
         {
             unsigned poll_to = 0;
             unsigned dq = 0;
@@ -2183,12 +2207,12 @@ static void *capture_drain_run(void *arg)
             unsigned infrm_fail = 0;
             unsigned dq_err = 0;
             int subdev_fd = rk_source_subdev_fd(enc->bound_source);
-            uint64_t last_dq_ns = streaming ? monotonic_ns() : 0;
-            uint64_t last_restart_ns = 0;
+            uint64_t last_dq_ns = queue.streaming ? monotonic_ns() : 0;
+            uint64_t last_restart_ns = queue.streaming ? 0 : monotonic_ns();
             uint64_t snapshot_hold_ns = 0;
             unsigned idr_tick = 0;
 
-            if (subdev_fd >= 0) {
+            if (subdev_fd >= 0 && enc->capture_fd >= 0) {
                 struct v4l2_event_subscription sub;
 
                 memset(&sub, 0, sizeof(sub));
@@ -2196,7 +2220,9 @@ static void *capture_drain_run(void *arg)
                 (void)xioctl(subdev_fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
             }
 
-            while (!enc->stop) {
+            while (!enc->stop && enc->capture_fd >= 0) {
+                uint32_t mem = queue.memory;
+                uint32_t dma_plane_len = queue.plane_len;
                 struct pollfd pfds[3];
                 uint64_t now = monotonic_ns();
                 int pr;
@@ -2210,7 +2236,9 @@ static void *capture_drain_run(void *arg)
                     snapshot_hold_ns = now;
                 }
 
-                capture_reclaim_done(enc, fd, mem, dma_fds, dma_plane_len, &hold);
+                if (queue.streaming) {
+                    capture_reclaim_done(enc, fd, mem, dma_fds, dma_plane_len, &hold);
+                }
                 pthread_mutex_lock(&enc->mutex);
                 live = enc->have_au;
                 pthread_mutex_unlock(&enc->mutex);
@@ -2229,48 +2257,37 @@ static void *capture_drain_run(void *arg)
                     }
                 }
                 /* Capture is stopped: VEPU encodes the no-signal frame. */
-                if (!streaming) {
+                if (!queue.streaming) {
                     ns_tick(enc, width, height, now);
                 }
-                if (!streaming && hdmi && capture_timing_supported(q_w, q_h)) {
+                if (!queue.streaming && hdmi && capture_timing_supported(q_w, q_h)) {
                     need_restart = true;
                 }
-                if (streaming && enc->scaled && enc->scale == NULL) {
+                if (queue.streaming && enc->scaled && enc->scale == NULL) {
                     need_restart = true;
                 }
-                if (streaming && no_signal_since_ns != 0 &&
-                    now - no_signal_since_ns >= RK_SIGNAL_LOSS_NS) {
-                    capture_wait_vepu_idle(enc);
-                    (void)xioctl(fd, VIDIOC_STREAMOFF, &type);
-                    streaming = false;
-                    last_dq_ns = 0;
-                    capture_reset_inflight(enc, &hold);
-                }
-                if (streaming && last_dq_ns != 0 && now - last_dq_ns >= RK_STALL_NS &&
-                    now - snapshot_hold_ns >= RK_STALL_NS) {
-                    if (!hdmi) {
-                        capture_wait_vepu_idle(enc);
-                        (void)xioctl(fd, VIDIOC_STREAMOFF, &type);
-                        streaming = false;
-                        last_dq_ns = 0;
-                        capture_reset_inflight(enc, &hold);
-                    } else {
-                        need_restart = true;
+                if (queue.streaming && !hdmi &&
+                    ((no_signal_since_ns != 0 && now - no_signal_since_ns >= RK_SIGNAL_LOSS_NS) ||
+                     (last_dq_ns != 0 && now - last_dq_ns >= RK_STALL_NS &&
+                      now - snapshot_hold_ns >= RK_STALL_NS))) {
+                    if (!capture_stop(enc, &queue, &hold, false)) {
+                        break;
                     }
+                    last_dq_ns = 0;
+                }
+                if (queue.streaming && last_dq_ns != 0 && now - last_dq_ns >= RK_STALL_NS &&
+                    now - snapshot_hold_ns >= RK_STALL_NS) {
+                    need_restart = true;
                 }
                 if (need_restart && now - last_restart_ns >= RK_RESTART_MIN_NS) {
-                    streaming = capture_restart_stream(
-                        enc, fd, type, mem, dma_fds, &queued, &width, &height, &fps, &encode_fps,
-                        &fourcc, &hor_stride, &enc_fmt, &dma_plane_len, &skip_dq, &hold, &src_w, &src_h);
+                    (void)capture_restart_stream(enc, &queue, &hold, &width, &height, &fps,
+                                                 &encode_fps, &fourcc, &hor_stride, &enc_fmt,
+                                                 &skip_dq, &src_w, &src_h);
                     last_restart_ns = monotonic_ns();
-                    last_dq_ns = streaming ? last_restart_ns : 0;
-                    capture_reset_inflight(enc, &hold);
-                    if (streaming) {
-                        display_remap_all(dma_maps, dma_map_lens, dma_fds, queued, dma_plane_len);
-                    }
+                    last_dq_ns = queue.streaming ? last_restart_ns : 0;
                     continue;
                 }
-                if (!streaming) {
+                if (!queue.streaming) {
                     usleep(20000);
                     continue;
                 }
@@ -2318,22 +2335,16 @@ static void *capture_drain_run(void *arg)
                     }
                     if (src_change) {
                         rk_source_timings(enc->bound_source, &ev_w, &ev_h, &ev_fps, &ev_hdmi);
-                        if (streaming && last_dq_ns != 0 && now - last_dq_ns < RK_STALL_NS &&
+                        if (queue.streaming && last_dq_ns != 0 && now - last_dq_ns < RK_STALL_NS &&
                             ev_hdmi && ev_w == src_w && ev_h == src_h) {
                             continue;
                         }
                         if (now - last_restart_ns >= RK_RESTART_MIN_NS) {
-                            streaming = capture_restart_stream(
-                                enc, fd, type, mem, dma_fds, &queued, &width, &height, &fps,
-                                &encode_fps, &fourcc, &hor_stride, &enc_fmt, &dma_plane_len,
-                                &skip_dq, &hold, &src_w, &src_h);
+                            (void)capture_restart_stream(enc, &queue, &hold, &width, &height, &fps,
+                                                         &encode_fps, &fourcc, &hor_stride, &enc_fmt,
+                                                         &skip_dq, &src_w, &src_h);
                             last_restart_ns = monotonic_ns();
-                            last_dq_ns = streaming ? last_restart_ns : 0;
-                            capture_reset_inflight(enc, &hold);
-                            if (streaming) {
-                                display_remap_all(dma_maps, dma_map_lens, dma_fds, queued,
-                                                  dma_plane_len);
-                            }
+                            last_dq_ns = queue.streaming ? last_restart_ns : 0;
                         }
                     }
                     continue;
@@ -2361,17 +2372,11 @@ static void *capture_drain_run(void *arg)
                 if (xioctl(fd, VIDIOC_DQBUF, &buf) < 0) {
                     dq_err++;
                     if (now - last_restart_ns >= RK_RESTART_MIN_NS) {
-                        streaming = capture_restart_stream(
-                            enc, fd, type, mem, dma_fds, &queued, &width, &height, &fps,
-                            &encode_fps, &fourcc, &hor_stride, &enc_fmt, &dma_plane_len,
-                            &skip_dq, &hold, &src_w, &src_h);
+                        (void)capture_restart_stream(enc, &queue, &hold, &width, &height, &fps,
+                                                     &encode_fps, &fourcc, &hor_stride, &enc_fmt,
+                                                     &skip_dq, &src_w, &src_h);
                         last_restart_ns = monotonic_ns();
-                        last_dq_ns = streaming ? last_restart_ns : 0;
-                        capture_reset_inflight(enc, &hold);
-                        if (streaming) {
-                            display_remap_all(dma_maps, dma_map_lens, dma_fds, queued,
-                                              dma_plane_len);
-                        }
+                        last_dq_ns = queue.streaming ? last_restart_ns : 0;
                     }
                     continue;
                 }
@@ -2576,27 +2581,10 @@ static void *capture_drain_run(void *arg)
                 }
             }
         }
-        rk_snapshot_quiesce(enc->bound_source);
-        if (streaming) {
-            xioctl(fd, VIDIOC_STREAMOFF, &type);
-        }
-        if (enc->drain_started) {
-            enc->stop = true;
-            wake_fd(enc->drain_wake);
-            pthread_join(enc->drain_thread, NULL);
-            enc->drain_started = false;
-        }
-        kmpp_close_encoder(enc);
-        display_unmap(dma_maps, dma_map_lens, ONEKVM_RK_MPP_BUFFER_COUNT);
-        rk_source_release_display(enc->bound_source);
-        kmpp_close_fds(dma_fds, ONEKVM_RK_MPP_BUFFER_COUNT);
+        (void)capture_stop(enc, &queue, &hold, false);
     }
 #endif
-    memset(&req, 0, sizeof(req));
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    xioctl(fd, VIDIOC_REQBUFS, &req);
-    close(fd);
-    enc->capture_fd = -1;
+    capture_close(enc);
     return NULL;
 }
 
@@ -2606,6 +2594,8 @@ static void *capture_drain(void *arg)
 
     (void)capture_drain_run(enc);
     pthread_mutex_lock(&enc->mutex);
+    /* All queues and hardware readers are gone, even on an early exit. */
+    rk_source_capture_release(enc->bound_source, enc);
     atomic_store(&enc->capture_exited, true);
     pthread_cond_broadcast(&enc->ready);
     pthread_mutex_unlock(&enc->mutex);
@@ -2628,15 +2618,6 @@ static void stop_bound_locked(struct rk_encoder *enc)
     pthread_mutex_lock(&enc->mutex);
     enc->capture_started = false;
     atomic_store(&enc->capture_exited, false);
-#ifdef ONEKVM_HAVE_ROCKIT
-    if (enc->venc_started) {
-        pthread_join(enc->venc_thread, NULL);
-        RK_MPI_VENC_StopRecvFrame(enc->venc_chn);
-        RK_MPI_VENC_DestroyChn(enc->venc_chn);
-        enc->venc_started = false;
-    }
-#endif
-    rk_source_capture_release(enc->bound_source, enc);
     enc->bound_source = NULL;
     enc->stop = false;
     enc->last_read_ns = 0;
