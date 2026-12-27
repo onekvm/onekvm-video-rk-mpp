@@ -22,6 +22,8 @@ static const struct onekvm_video_backend_v1 kBackend = {
     .struct_size = sizeof(struct onekvm_video_backend_v1),
     .abi_version = ONEKVM_VIDEO_BACKEND_ABI_V1,
     .driver_id = ONEKVM_RK_MPP_DRIVER_ID,
+    /* Only primary codecs here. The protocol MJPEG reader taps the primary
+     * binding and cannot own CIF as a standalone primary encoder. */
     .codec_mask = ONEKVM_VIDEO_CODEC_MASK_AUTO | ONEKVM_VIDEO_CODEC_MASK_H264 |
                   ONEKVM_VIDEO_CODEC_MASK_H265,
     .features = ONEKVM_VIDEO_FEATURE_SIGNAL_PRESENT | ONEKVM_VIDEO_FEATURE_KEYFRAME |

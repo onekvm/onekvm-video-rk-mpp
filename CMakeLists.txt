@@ -129,6 +129,7 @@ if(BUILD_TESTING)
     onekvm_enable_warnings(snapshot-test)
     target_link_libraries(snapshot-test PRIVATE Threads::Threads)
     add_test(NAME snapshot COMMAND snapshot-test)
+    set_tests_properties(snapshot PROPERTIES TIMEOUT 15)
 
     add_executable(source-reset-test tests/source-reset-test.c src/rga_scale.c
         src/snapshot.c src/rk_mpp_encoder.c src/no_signal.c src/edid_store.c)

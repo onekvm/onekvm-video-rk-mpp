@@ -12,6 +12,7 @@
 #include "kmpp_vcodec.h"
 #include "rga_scale.h"
 #include "rk_mpp_encoder.h"
+#include "snapshot.h"
 #include "v4l2_mplane.h"
 
 static int live = 1;
@@ -19,6 +20,9 @@ static int signal_present = 1;
 static int fail_rga;
 static int fail_poll;
 static int fail_setup;
+static int empty_packet;
+static int last_quality;
+static unsigned last_fps;
 static unsigned creates;
 static unsigned returns;
 static unsigned stops;
@@ -77,12 +81,14 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         struct kmpp_onekvm_setup *setup = (void *)(uintptr_t)msg->data_ptr;
         assert(setup->coding == 8 && setup->fmt == 0);
         assert(setup->width == (unsigned)requested_width && setup->height == (unsigned)requested_height);
+        last_fps = setup->fps;
         return fail_setup ? -1 : 0;
     } else if (msg->cmd == KMPP_VCODEC_CHAN_CONTROL) {
         struct kmpp_jpeg_quality *quality = (void *)(uintptr_t)msg->data_ptr;
         assert(msg->size == 2832);
         assert(msg->ctrl_cmd == 0x00320007);
         assert(quality->change == 4 && quality->q_factor >= 1 && quality->q_factor <= 99);
+        last_quality = quality->q_factor;
         assert(quality->qf_max == quality->q_factor && quality->qf_min == quality->q_factor);
     } else if (msg->cmd == KMPP_VCODEC_CHAN_ONEKVM_ALLOC_DMA) {
         struct kmpp_dma_alloc *dma = (void *)(uintptr_t)msg->data_ptr;
@@ -91,7 +97,8 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         dma_allocated++;
     } else if (msg->cmd == KMPP_VCODEC_CHAN_IN_FRM_RDY) {
         struct kmpp_frame_infos *frame = (void *)(uintptr_t)msg->data_ptr;
-        assert(frame->fd == 101 && frame->jpeg_chan_id == -1 && frame->fmt == 0);
+        assert(frame->fd == (signal_present ? 101u : 100u) && frame->jpeg_chan_id == -1 && frame->fmt == 0);
+        assert(rk_snapshot_holds(&source_token, 100) == !signal_present);
         assert(frame->pts == 123456 && frame->width == (unsigned)requested_width);
     } else if (msg->cmd == KMPP_VCODEC_CHAN_OUT_STRM_BUF_RDY) {
         struct kmpp_venc_packet *packet = (void *)(uintptr_t)msg->data_ptr;
@@ -103,8 +110,9 @@ static int mock_ioctl(int fd, unsigned long request, ...)
             output[30] = 0xff;
             output[31] = 0xd9;
         }
-        packet->len = 32;
+        packet->len = empty_packet ? 0 : 32;
     } else if (msg->cmd == KMPP_VCODEC_CHAN_OUT_STRM_END) {
+        assert(rk_snapshot_holds(&source_token, 100) == !signal_present);
         returns++;
     } else if (msg->cmd == KMPP_VCODEC_CHAN_STOP) {
         stops++;
@@ -144,9 +152,9 @@ int rk_source_output_size(void *source, int width, int height, int *dw, int *dh)
     return 0;
 }
 
-static void *produce(void *ignored)
+static void wait_for_input_request(void)
 {
-    (void)ignored;
+    uint64_t deadline = snapshot_now() + 1000000000ull;
     for (;;) {
         bool pending;
         pthread_mutex_lock(&snapshot_lock);
@@ -155,9 +163,20 @@ static void *produce(void *ignored)
         if (pending) {
             break;
         }
+        assert(snapshot_now() < deadline);
         usleep(100);
     }
-    rk_snapshot_offer(&source_token, 100, 1920, 1080, V4L2_PIX_FMT_NV16,
+}
+
+static void *produce(void *ignored)
+{
+    (void)ignored;
+    wait_for_input_request();
+    if (!signal_present) {
+        assert(rk_mjpeg_waiting(&source_token));
+    }
+    rk_snapshot_offer(&source_token, 100, 1920, 1080,
+                        signal_present ? V4L2_PIX_FMT_NV16 : V4L2_PIX_FMT_NV12,
                         1920, 1920u * 1088u * 2u, 123456000);
     return NULL;
 }
@@ -187,6 +206,7 @@ void rk_encoder_destroy(void *encoder)
 {
     (void)encoder;
     pthread_join(producer, NULL);
+    rk_snapshot_quiesce(&source_token);
     temporary_destroyed++;
 }
 
@@ -242,6 +262,175 @@ static int capture(struct onekvm_video_snapshot_request_v1 *request,
     return status;
 }
 
+static int read_mjpeg(double quality, bool offer, uint64_t expected_size)
+{
+    char error[128] = {0};
+    uint8_t output[40];
+    struct onekvm_video_packet_v1 packet = {.struct_size = sizeof(packet), .data_size = 123};
+    int status;
+
+    if (offer) {
+        assert(pthread_create(&producer, NULL, produce, NULL) == 0);
+    }
+    status = rk_mjpeg_read(&source_token, quality, 30, output, sizeof(output),
+                            &packet, error, sizeof(error));
+    if (offer) {
+        pthread_join(producer, NULL);
+    }
+    assert(!rk_snapshot_holds(&source_token, 100));
+    assert(packet.codec == ONEKVM_VIDEO_CODEC_MJPEG && packet.data_size == expected_size);
+    if (expected_size) {
+        assert(packet.data == output && packet.key_frame && packet.pts_ns == 123456000);
+        assert(output[0] == 0xff && output[1] == 0xd8 && output[31] == 0xd9);
+    } else {
+        assert(!packet.data && !packet.key_frame && !packet.pts_ns);
+    }
+    return status;
+}
+
+static void *cancel_pending_stream(void *ignored)
+{
+    struct onekvm_video_snapshot_request_v1 req = {.struct_size = sizeof(req), .timeout_ms = 5};
+    struct onekvm_video_snapshot_result_v1 result = {.struct_size = sizeof(result)};
+    char error[128];
+    (void)ignored;
+
+    wait_for_input_request();
+    /* No CIF frame is offered. Waiting for the reader must be bounded. */
+    assert(rk_source_snapshot(&source_token, &req, NULL, 0, &result, error, sizeof(error)) ==
+           ONEKVM_VIDEO_RESOURCE_TIMEOUT);
+    rk_snapshot_quiesce(&source_token);
+    return NULL;
+}
+
+static void *stream_read(void *ignored)
+{
+    (void)ignored;
+    assert(read_mjpeg(0.5, false, 32) == 0);
+    return NULL;
+}
+
+static void *queued_snapshot(void *ignored)
+{
+    struct onekvm_video_snapshot_request_v1 req = {.struct_size = sizeof(req)};
+    uint8_t output[40];
+    (void)ignored;
+    assert(capture(&req, output, sizeof(output), false) == 0);
+    return NULL;
+}
+
+static void test_snapshot_during_stream(void)
+{
+    pthread_t reader, shot;
+    struct onekvm_video_snapshot_request_v1 req = {.struct_size = sizeof(req)};
+    struct onekvm_video_snapshot_result_v1 result = {.struct_size = sizeof(result)};
+    char error[128];
+    uint64_t deadline = snapshot_now() + 1000000000ull;
+
+    assert(pthread_create(&reader, NULL, stream_read, NULL) == 0);
+    wait_for_input_request();
+    assert(pthread_create(&shot, NULL, queued_snapshot, NULL) == 0);
+    for (;;) {
+        pthread_mutex_lock(&snapshot_lock);
+        bool waiting = snapshot_waiting;
+        pthread_mutex_unlock(&snapshot_lock);
+        if (waiting) {
+            break;
+        }
+        assert(snapshot_now() < deadline);
+        usleep(100);
+    }
+    /* Only the first snapshot may wait. New stream reads skip this tick. */
+    assert(rk_source_snapshot(&source_token, &req, NULL, 0, &result, error, sizeof(error)) ==
+           ONEKVM_VIDEO_RESOURCE_BUSY);
+    assert(read_mjpeg(0.5, false, 0) == 0);
+    produce(NULL);
+    pthread_join(reader, NULL);
+    produce(NULL);
+    pthread_join(shot, NULL);
+    assert(last_fps == 1 && last_quality == 80);
+    assert(read_mjpeg(0.5, true, 32) == 0 && last_fps == 30);
+}
+
+static void *interrupt_snapshot(void *ignored)
+{
+    wait_for_input_request();
+    /* The ongoing one-shot keeps its loan. A paced viewer skips a frame. */
+    assert(read_mjpeg(0.5, false, 0) == 0);
+    return produce(ignored);
+}
+
+static void test_stream(void)
+{
+    unsigned before = creates;
+    unsigned packets = returns;
+    unsigned inputs = dma_allocated;
+    unsigned temporary = temporary_created;
+
+    /* A secondary reader must not take ownership if it races the primary. */
+    live = 0;
+    assert(read_mjpeg(0.7, false, 0) == 0);
+    live = 1;
+    signal_present = 0;
+    assert(read_mjpeg(0.7, false, 0) == 0);
+    signal_present = 1;
+    assert(creates == before && temporary_created == temporary);
+
+    assert(read_mjpeg(0.7, true, 32) == 0);
+    assert(read_mjpeg(0.7, true, 32) == 0);
+    assert(creates == before + 1 && returns == packets + 2 && last_fps == 30);
+    assert(last_quality == 69 && dma_allocated == inputs + 1 && dma_closed == inputs);
+    assert(read_mjpeg(0.5, true, 32) == 0);
+    assert(last_quality == 49 && creates == before + 2 && dma_closed == inputs + 1);
+    assert(pthread_create(&producer, NULL, cancel_pending_stream, NULL) == 0);
+    assert(read_mjpeg(0.5, false, 0) == 0);
+    pthread_join(producer, NULL);
+    assert(dma_allocated == dma_closed && rga_opened == rga_closed && jpeg_opened == jpeg_closed);
+    signal_present = 0;
+    assert(read_mjpeg(0.5, false, 0) == 0 && creates == before + 2);
+    /* Reuse the primary's immutable no-signal DMA through OUT_STRM_END. */
+    inputs = dma_allocated;
+    assert(read_mjpeg(0.5, true, 32) == 0);
+    assert(read_mjpeg(0.5, true, 32) == 0 && creates == before + 3);
+    assert(dma_allocated == inputs && rga_opened == rga_closed);
+    rk_snapshot_quiesce(&source_token);
+    assert(jpeg_opened == jpeg_closed);
+    fail_poll = 1;
+    assert(read_mjpeg(0.5, true, 0) == 0 && jpeg_opened == jpeg_closed);
+    fail_poll = 0;
+    signal_present = 1;
+    assert(read_mjpeg(0.5, true, 32) == 0 && creates == before + 5);
+
+    fail_poll = 1;
+    assert(read_mjpeg(0.5, true, 0) == 0);
+    fail_poll = 0;
+    assert(dma_allocated == dma_closed && jpeg_opened == jpeg_closed);
+    fail_rga = 1;
+    assert(read_mjpeg(0.5, true, 0) == ONEKVM_VIDEO_RESOURCE_BUSY);
+    fail_rga = 0;
+    assert(rga_opened == rga_closed);
+    empty_packet = 1;
+    packets = returns;
+    assert(read_mjpeg(0.5, true, 0) == ONEKVM_VIDEO_RESOURCE_BUSY);
+    assert(returns == packets + 1);
+    empty_packet = 0;
+    assert(read_mjpeg(0.5, true, 32) == 0);
+
+    /* A one-shot may borrow the JPEG channel between stream reads. */
+    struct onekvm_video_snapshot_request_v1 request = {.struct_size = sizeof(request)};
+    uint8_t output[40];
+    assert(pthread_create(&producer, NULL, interrupt_snapshot, NULL) == 0);
+    assert(capture(&request, output, sizeof(output), false) == 0);
+    pthread_join(producer, NULL);
+    assert(last_fps == 1 && last_quality == 80);
+    assert(read_mjpeg(0.5, true, 32) == 0 && last_fps == 30);
+    test_snapshot_during_stream();
+    rk_mjpeg_close(&source_token);
+    rk_mjpeg_close(&source_token);
+    assert(dma_allocated == dma_closed && rga_opened == rga_closed && jpeg_opened == jpeg_closed);
+    assert(temporary_created == temporary);
+}
+
 int main(void)
 {
     struct onekvm_video_snapshot_request_v1 request = {
@@ -294,5 +483,6 @@ int main(void)
     assert(capture(&request, output, sizeof(output), false) == ONEKVM_VIDEO_RESOURCE_INVALID);
     assert(returns == 5 && creates == jpeg_closed && stops + 1 == creates);
     assert(dma_allocated == 8 && rga_opened == 9);
+    test_stream();
     return 0;
 }

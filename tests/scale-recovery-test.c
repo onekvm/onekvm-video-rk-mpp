@@ -218,9 +218,36 @@ bool rk_snapshot_source_busy(void *source)
     return false;
 }
 
+bool rk_mjpeg_waiting(void *source)
+{
+    (void)source;
+    return false;
+}
+
 void rk_snapshot_quiesce(void *source)
 {
     (void)source;
+}
+
+void rk_mjpeg_close(void *source)
+{
+    (void)source;
+    assert(0 && "H.26x scale recovery must not close a JPEG reader");
+}
+
+int32_t rk_mjpeg_read(void *source, double quality, int fps, uint8_t *data, size_t capacity,
+                      struct onekvm_video_packet_v1 *packet, char *error, uint32_t error_capacity)
+{
+    (void)source;
+    (void)quality;
+    (void)fps;
+    (void)data;
+    (void)capacity;
+    (void)packet;
+    (void)error;
+    (void)error_capacity;
+    assert(0 && "unexpected JPEG read");
+    return -1;
 }
 
 static struct rk_encoder *make_encoder(void)

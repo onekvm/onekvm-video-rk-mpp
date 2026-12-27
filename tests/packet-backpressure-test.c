@@ -107,6 +107,28 @@ int main(void)
     assert(kmpp_drain_packets(encoder, 0) == 1);
     assert(gets == 1 && ends == 1 && encoder->in_flight == 0 && encoder->au_done == 1);
     assert(encoder->q_count == 1 && encoder->queue[0].slab == 2);
+    {
+        /* VNC alone can borrow the no-signal frame while H.26x is paused. */
+        int token;
+        uint64_t now = monotonic_ns();
+        encoder->bound_source = &token;
+        encoder->ns_drawn = true;
+        encoder->ns_checked_ns = now;
+        encoder->ns_fd = 100;
+        encoder->ns_stride = encoder->active_width = 1920;
+        encoder->active_height = 1080;
+        snapshot_job.source = &token;
+        snapshot_job.pending = true;
+        snapshot_job.stream = true;
+        ns_submit(encoder, now);
+        assert(encoder->vepu_paused && encoder->in_flight == 0);
+        assert(rk_snapshot_holds(&token, 100) && snapshot_job.nv12);
+        assert(snapshot_job.width == 1920 && snapshot_job.height == 1080);
+        snapshot_release_input();
+        snapshot_job.source = NULL;
+        encoder->ns_fd = -1;
+        encoder->bound_source = NULL;
+    }
     encoder->vcodec_fd = -1;
     rk_encoder_destroy(encoder);
     {

@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -158,6 +159,20 @@ struct rk_encoder {
 
 static pthread_mutex_t g_resource_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_active_h26x;
+#ifndef ONEKVM_HAVE_ROCKIT
+static struct rk_encoder *g_mjpeg_owner;
+#endif
+
+static bool encoder_config_supported(const struct onekvm_video_encoder_config_v1 *config)
+{
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (config->codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        return isfinite(config->quality_factor) &&
+               config->quality_factor >= 0.0 && config->quality_factor <= 1.0;
+    }
+#endif
+    return onekvm_codec_supported(config->codec);
+}
 
 static int xioctl(int fd, unsigned long request, void *arg)
 {
@@ -958,6 +973,10 @@ static void kmpp_close_encoder(struct rk_encoder *enc)
 {
     int fd;
 
+    if (enc->ns_channel) {
+        /* A JPEG reader may still be encoding directly from ns_fd. */
+        rk_snapshot_quiesce(enc->bound_source);
+    }
     pthread_mutex_lock(&enc->mutex);
     fd = enc->vcodec_fd;
     enc->vcodec_fd = -1;
@@ -1302,6 +1321,7 @@ static void ns_submit(struct rk_encoder *enc, uint64_t now)
     struct kmpp_frame_infos info;
     int width = enc->active_width;
     int height = enc->active_height;
+    bool h26x;
     bool idr;
 
     pthread_mutex_lock(&enc->mutex);
@@ -1316,20 +1336,22 @@ static void ns_submit(struct rk_encoder *enc, uint64_t now)
         latency_submit_reset_locked(enc);
         enc->force_keyframe = true;
     }
-    if (!reader_active(enc->last_read_ns, now)) {
+    h26x = reader_active(enc->last_read_ns, now);
+    if (!h26x) {
         if (!enc->vepu_paused) {
             queue_flush_locked(enc);
             enc->vepu_paused = true;
         }
-        pthread_mutex_unlock(&enc->mutex);
-        return;
-    }
-    if (enc->vepu_paused) {
+    } else if (enc->vepu_paused) {
         enc->vepu_paused = false;
         enc->force_keyframe = true;
     }
     pthread_mutex_unlock(&enc->mutex);
-    if (!enc->ns_drawn || now - enc->ns_checked_ns >= RK_NS_CHECK_NS) {
+    if (!h26x && !rk_mjpeg_waiting(enc->bound_source)) {
+        return;
+    }
+    if (!enc->ns_drawn || (now - enc->ns_checked_ns >= RK_NS_CHECK_NS &&
+                           !rk_snapshot_holds(enc->bound_source, enc->ns_fd))) {
         struct rk_no_signal_token token;
 
         enc->ns_checked_ns = now;
@@ -1345,6 +1367,13 @@ static void ns_submit(struct rk_encoder *enc, uint64_t now)
             enc->force_keyframe = true;
             pthread_mutex_unlock(&enc->mutex);
         }
+    }
+    /* Both codecs can read the same immutable NV12 frame. Neither a second
+     * placeholder allocation nor an H.26x submission is needed for VNC. */
+    rk_snapshot_offer(enc->bound_source, enc->ns_fd, width, height, V4L2_PIX_FMT_NV12,
+                      enc->ns_stride, enc->ns_bytes, now);
+    if (!h26x) {
+        return;
     }
     memset(&info, 0, sizeof(info));
     info.width = (uint32_t)width;
@@ -2604,6 +2633,13 @@ static void *capture_drain(void *arg)
 
 static void stop_bound_locked(struct rk_encoder *enc)
 {
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (enc->config.codec == ONEKVM_VIDEO_CODEC_MJPEG && enc->bound_source != NULL) {
+        rk_mjpeg_close(enc->bound_source);
+        enc->bound_source = NULL;
+        return;
+    }
+#endif
     if (!enc->capture_started) {
         return;
     }
@@ -2638,7 +2674,7 @@ int32_t rk_encoder_create(const struct onekvm_video_encoder_config_v1 *config, v
     }
     if (config == NULL || out == NULL ||
         config->struct_size < sizeof(struct onekvm_video_encoder_config_v1) ||
-        !onekvm_codec_supported(config->codec)) {
+        !encoder_config_supported(config)) {
         onekvm_set_error(error, error_capacity, "invalid video encoder config");
         return -1;
     }
@@ -2697,7 +2733,20 @@ int32_t rk_encoder_create(const struct onekvm_video_encoder_config_v1 *config, v
     enc->venc_chn = 0;
 #endif
     pthread_mutex_lock(&g_resource_lock);
-    g_active_h26x++;
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (enc->config.codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        if (g_mjpeg_owner != NULL) {
+            pthread_mutex_unlock(&g_resource_lock);
+            rk_encoder_destroy(enc);
+            onekvm_set_error(error, error_capacity, "MJPEG channel is in use");
+            return ONEKVM_VIDEO_RESOURCE_BUSY;
+        }
+        g_mjpeg_owner = enc;
+    } else
+#endif
+    {
+        g_active_h26x++;
+    }
     pthread_mutex_unlock(&g_resource_lock);
     *out = enc;
     return 0;
@@ -2709,12 +2758,23 @@ int32_t rk_encoder_reset(void *opaque, const struct onekvm_video_encoder_config_
     struct rk_encoder *enc = opaque;
 
     if (enc == NULL || config == NULL ||
-        config->struct_size < sizeof(*config) || !onekvm_codec_supported(config->codec)) {
+        config->struct_size < sizeof(*config) || !encoder_config_supported(config)) {
         onekvm_set_error(error, error_capacity, "invalid video encoder config");
         return -1;
     }
     pthread_mutex_lock(&enc->mutex);
 #ifndef ONEKVM_HAVE_ROCKIT
+    if (enc->config.codec == ONEKVM_VIDEO_CODEC_MJPEG || config->codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        if (enc->config.codec != config->codec) {
+            pthread_mutex_unlock(&enc->mutex);
+            onekvm_set_error(error, error_capacity, "cannot switch the capture owner and JPEG reader");
+            return ONEKVM_VIDEO_RESOURCE_UNSUPPORTED;
+        }
+        /* Reconfigure the JPEG channel at the next read, without losing CIF. */
+        enc->config = *config;
+        pthread_mutex_unlock(&enc->mutex);
+        return 0;
+    }
     if (enc->config.codec == onekvm_resolved_codec(config->codec) &&
         enc->config.fps == config->fps && enc->config.gop == config->gop) {
         if (enc->vcodec_fd >= 0) {
@@ -2837,6 +2897,13 @@ void rk_encoder_destroy(void *opaque)
     enc->stream_cap = 0;
     pthread_mutex_unlock(&enc->mutex);
     pthread_mutex_lock(&g_resource_lock);
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (enc->config.codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        if (g_mjpeg_owner == enc) {
+            g_mjpeg_owner = NULL;
+        }
+    } else
+#endif
     if (g_active_h26x > 0) {
         g_active_h26x--;
     }
@@ -2871,6 +2938,18 @@ int32_t rk_encoder_bind_source(void *opaque, void *source, char *error, uint32_t
         return -1;
     }
     pthread_mutex_lock(&enc->mutex);
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (enc->config.codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        /* Core keeps its primary bound for all video consumers, even when
+         * there is no H.26x reader. Never race it for ownership of CIF. */
+        if (enc->bound_source != source) {
+            stop_bound_locked(enc);
+            enc->bound_source = source;
+        }
+        pthread_mutex_unlock(&enc->mutex);
+        return 0;
+    }
+#endif
     /* A capture thread that returned on its own leaves nothing to read:
      * restart it instead of reporting the dead binding as bound. */
     if (enc->capture_started && enc->bound_source == source &&
@@ -2922,6 +3001,30 @@ int32_t rk_encoder_read_packet(void *opaque, struct onekvm_video_packet_v1 *pack
         deadline.tv_nsec -= 1000000000L;
     }
     pthread_mutex_lock(&enc->mutex);
+#ifndef ONEKVM_HAVE_ROCKIT
+    if (enc->config.codec == ONEKVM_VIDEO_CODEC_MJPEG) {
+        int32_t status;
+
+        /* The ABI borrows this buffer until the next call. The KMPP packet
+         * itself is returned before publishing the frame to the caller. */
+        if (enc->stream_buf == NULL && enc->bound_source != NULL) {
+            enc->stream_cap = RK_MAX_STREAM_BYTES;
+            enc->stream_buf = malloc(enc->stream_cap);
+            if (enc->stream_buf == NULL) {
+                pthread_mutex_unlock(&enc->mutex);
+                onekvm_set_error(error, error_capacity, "allocate MJPEG output: out of memory");
+                return -1;
+            }
+        }
+        status = rk_mjpeg_read(enc->bound_source, enc->config.quality_factor, enc->config.fps,
+                               enc->stream_buf, enc->stream_cap, packet, error, error_capacity);
+        if (status == 0 && packet->data_size && packet->pts_ns) {
+            onekvm_store_stage_ns(&enc->last_encode_ns, monotonic_ns() - packet->pts_ns);
+        }
+        pthread_mutex_unlock(&enc->mutex);
+        return status;
+    }
+#endif
     enc->last_read_ns = monotonic_ns();
     while (enc->q_count == 0 && !enc->stop) {
         if (pthread_cond_timedwait(&enc->ready, &enc->mutex, &deadline) == ETIMEDOUT) {
@@ -3016,10 +3119,16 @@ int32_t rk_encoder_resources(struct onekvm_video_encoder_resources_v1 *resources
     }
     pthread_mutex_lock(&g_resource_lock);
     resources->policy_h26x_capacity = 1;
-    resources->policy_jpeg_capacity = 0;
     resources->active_h26x = g_active_h26x;
+#ifdef ONEKVM_HAVE_ROCKIT
+    resources->policy_jpeg_capacity = 0;
     resources->active_jpeg = 0;
     resources->hardware_channel_capacity = 1;
+#else
+    resources->policy_jpeg_capacity = 1;
+    resources->active_jpeg = g_mjpeg_owner != NULL;
+    resources->hardware_channel_capacity = 2;
+#endif
     resources->input_mode_mask = ONEKVM_VIDEO_ENCODER_INPUT_MASK_BOUND;
     resources->purpose_mask = ONEKVM_VIDEO_ENCODER_PURPOSE_MASK_REALTIME;
     resources->flags = 0;
