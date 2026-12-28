@@ -31,6 +31,7 @@ static int test_ioctl(int fd, unsigned long request, ...)
 static void adaptive_rate(uint32_t codec)
 {
     const char *key = "ONEKVM_KMPP_ADAPTIVE_QP";
+    const int floor_qp = codec == ONEKVM_VIDEO_CODEC_H265 ? 40 : 42;
     struct onekvm_video_encoder_config_v1 cfg = {
         .struct_size = sizeof(cfg), .codec = codec, .fps = 0, .gop = 60,
         .quality_factor = 0.5, .bitrate_kbps = 1900,
@@ -49,7 +50,7 @@ static void adaptive_rate(uint32_t codec)
         enc->vcodec_fd = 42;
         assert(kmpp_apply_rate_locked(enc, &cfg, true) == 0);
         assert(enc->constrained == (i == 2));
-        assert(last_rate.initial_qp == (i == 2 ? 32 : 0));
+        assert(last_rate.initial_qp == (i == 2 ? floor_qp : 0));
         assert(last_rate.min_qp == last_rate.initial_qp && !last_rate.max_qp);
         assert(last_rate.bps == 1900000 && !enc->config.min_qp);
         if (i != 2) {
@@ -65,7 +66,7 @@ static void adaptive_rate(uint32_t codec)
         assert(enc->constrained && enc->config.bitrate_kbps == 1900);
         fail_update = 0;
         const int caps[] = {2200, 2400, 2200, 2000, 0, 1999};
-        const int floors[] = {32, 0, 0, 32, 0, 32};
+        const int floors[] = {floor_qp, 0, 0, floor_qp, 0, floor_qp};
         for (unsigned j = 0; j < sizeof(caps) / sizeof(caps[0]); ++j) {
             cfg.bitrate_kbps = caps[j];
             assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
@@ -74,7 +75,7 @@ static void adaptive_rate(uint32_t codec)
             assert(!last_rate.max_qp && !enc->config.initial_qp && !enc->config.min_qp);
         }
         assert(rk_encoder_set_quality(enc, 0.8, error, sizeof(error)) == 0);
-        assert(enc->constrained && last_rate.min_qp == 32);
+        assert(enc->constrained && last_rate.min_qp == floor_qp);
         for (unsigned j = 0; j < 3; ++j) {
             cfg.initial_qp = j == 0 ? 22 : 0;
             cfg.min_qp = j == 1 ? 12 : 0;
