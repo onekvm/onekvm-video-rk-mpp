@@ -28,6 +28,83 @@ static int test_ioctl(int fd, unsigned long request, ...)
 #include "../src/rk_mpp_encoder.c"
 #undef ioctl
 
+static void adaptive_rate(uint32_t codec)
+{
+    const char *key = "ONEKVM_KMPP_ADAPTIVE_QP";
+    struct onekvm_video_encoder_config_v1 cfg = {
+        .struct_size = sizeof(cfg), .codec = codec, .fps = 0, .gop = 60,
+        .quality_factor = 0.5, .bitrate_kbps = 1900,
+    };
+    char error[128];
+    void *opaque;
+    const char *options[] = {"0", "yes", "1"};
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(setenv(key, options[i], 1) == 0);
+        assert(rk_encoder_create(&cfg, &opaque, error, sizeof(error)) == 0);
+        struct rk_encoder *enc = opaque;
+        assert(enc->adaptive_qp == (i == 2));
+        enc->active_width = 1920;
+        enc->active_height = 1080;
+        enc->active_fps = 60;
+        enc->vcodec_fd = 42;
+        assert(kmpp_apply_rate_locked(enc, &cfg, true) == 0);
+        assert(enc->constrained == (i == 2));
+        assert(last_rate.initial_qp == (i == 2 ? 32 : 0));
+        assert(last_rate.min_qp == last_rate.initial_qp && !last_rate.max_qp);
+        assert(last_rate.bps == 1900000 && !enc->config.min_qp);
+        if (i != 2) {
+            enc->vcodec_fd = -1;
+            rk_encoder_destroy(enc);
+            continue;
+        }
+
+        /* Only a successful ioctl can change either the band or the config. */
+        cfg.bitrate_kbps = 2400;
+        fail_update = -1;
+        assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) < 0);
+        assert(enc->constrained && enc->config.bitrate_kbps == 1900);
+        fail_update = 0;
+        const int caps[] = {2200, 2400, 2200, 2000, 0, 1999};
+        const int floors[] = {32, 0, 0, 32, 0, 32};
+        for (unsigned j = 0; j < sizeof(caps) / sizeof(caps[0]); ++j) {
+            cfg.bitrate_kbps = caps[j];
+            assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
+            assert(last_rate.bps == (caps[j] ? (unsigned)caps[j] * 1000 : 3000000));
+            assert(last_rate.initial_qp == floors[j] && last_rate.min_qp == floors[j]);
+            assert(!last_rate.max_qp && !enc->config.initial_qp && !enc->config.min_qp);
+        }
+        assert(rk_encoder_set_quality(enc, 0.8, error, sizeof(error)) == 0);
+        assert(enc->constrained && last_rate.min_qp == 32);
+        for (unsigned j = 0; j < 3; ++j) {
+            cfg.initial_qp = j == 0 ? 22 : 0;
+            cfg.min_qp = j == 1 ? 12 : 0;
+            cfg.max_qp = j == 2 ? 48 : 0;
+            assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
+            assert(!enc->constrained && last_rate.initial_qp == cfg.initial_qp);
+            assert(last_rate.min_qp == cfg.min_qp && last_rate.max_qp == cfg.max_qp);
+        }
+        cfg.max_qp = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            enc->active_width = j == 0 ? 1280 : 1920;
+            enc->active_height = j == 1 ? 720 : 1080;
+            enc->active_fps = j == 2 ? 30 : j == 3 ? 0 : 60;
+            assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
+            assert(!enc->constrained && !last_rate.initial_qp && !last_rate.min_qp);
+        }
+        enc->active_fps = 60;
+        fail_update = -1;
+        assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) < 0);
+        assert(!enc->constrained);
+        fail_update = 0;
+        cfg.bitrate_kbps = 2200;
+        assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
+        assert(!enc->constrained && !enc->force_keyframe && enc->vcodec_fd == 42);
+        enc->vcodec_fd = -1;
+        rk_encoder_destroy(enc);
+    }
+    assert(unsetenv(key) == 0);
+}
+
 int main(void)
 {
     /* Reader activity: a read newer than the captured frame is active. */
@@ -96,5 +173,8 @@ int main(void)
         worker->vcodec_fd = -1;
         rk_encoder_destroy(worker);
     }
+    adaptive_rate(ONEKVM_VIDEO_CODEC_H264);
+    adaptive_rate(ONEKVM_VIDEO_CODEC_H265);
+    adaptive_rate(ONEKVM_VIDEO_CODEC_AUTO);
     return 0;
 }
