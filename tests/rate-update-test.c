@@ -39,9 +39,9 @@ static void adaptive_rate(uint32_t codec)
     };
     char error[128];
     void *opaque;
-    const char *options[] = {"0", "yes", "1"};
+    const char *env_values[] = {"0", "yes", "1"};
     for (unsigned i = 0; i < 3; ++i) {
-        assert(setenv(key, options[i], 1) == 0);
+        assert(setenv(key, env_values[i], 1) == 0);
         assert(rk_encoder_create(&cfg, &opaque, error, sizeof(error)) == 0);
         struct rk_encoder *enc = opaque;
         assert(enc->config.codec == (avc ? ONEKVM_VIDEO_CODEC_H264 : ONEKVM_VIDEO_CODEC_H265));
@@ -50,7 +50,7 @@ static void adaptive_rate(uint32_t codec)
         enc->active_height = 1080;
         enc->active_fps = 60;
         enc->vcodec_fd = 42;
-        assert(kmpp_apply_rate_locked(enc, &cfg, true) == 0);
+        assert(kmpp_apply_rate_locked(enc, &cfg, enc->adaptive_qp, true) == 0);
         assert(enc->constrained == (i == 2));
         assert(last_rate.initial_qp == (i == 2 ? floor_qp : 0));
         assert(last_rate.min_qp == last_rate.initial_qp && !last_rate.max_qp);
@@ -58,12 +58,29 @@ static void adaptive_rate(uint32_t codec)
         if (i != 2) {
             struct onekvm_video_encoder_config_v1 tiny = cfg;
             tiny.bitrate_kbps = 730;
-            assert(kmpp_apply_rate_locked(enc, &tiny, true) == 0);
+            assert(kmpp_apply_rate_locked(enc, &tiny, enc->adaptive_qp, true) == 0);
             assert(!last_rate.initial_qp && !last_rate.min_qp && !last_rate.max_qp);
             enc->vcodec_fd = -1;
             rk_encoder_destroy(enc);
             continue;
         }
+
+        /* An extended reset changes policy even at the same bitrate. */
+        struct onekvm_video_encoder_options_v1 policy = { .base = cfg };
+        policy.base.struct_size = sizeof(policy);
+        fail_update = -1;
+        assert(rk_encoder_reset(enc, &policy.base, error, sizeof(error)) < 0);
+        assert(enc->adaptive_qp && enc->constrained);
+        fail_update = 0;
+        assert(rk_encoder_reset(enc, &policy.base, error, sizeof(error)) == 0);
+        assert(!enc->adaptive_qp && !enc->constrained && !last_rate.min_qp);
+        assert(enc->config.struct_size == sizeof(cfg));
+        assert(rk_encoder_set_quality(enc, 0.6, error, sizeof(error)) == 0);
+        assert(!enc->adaptive_qp && !last_rate.min_qp);
+        policy.adaptive_compression = 1;
+        assert(rk_encoder_reset(enc, &policy.base, error, sizeof(error)) == 0);
+        assert(enc->adaptive_qp && enc->constrained && last_rate.min_qp == floor_qp);
+        assert(enc->vcodec_fd == 42 && !enc->force_keyframe);
 
         /* Only a successful ioctl can change either the band or the config. */
         cfg.bitrate_kbps = 2400;
@@ -82,8 +99,8 @@ static void adaptive_rate(uint32_t codec)
         };
         for (unsigned j = 0; j < sizeof(steps) / sizeof(steps[0]); ++j) {
             const int expected = avc ? steps[j].avc : steps[j].hevc;
-            cfg.bitrate_kbps = steps[j].kbps;
-            assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
+            policy.base.bitrate_kbps = steps[j].kbps;
+            assert(rk_encoder_reset(enc, &policy.base, error, sizeof(error)) == 0);
             assert(last_rate.bps == (steps[j].kbps ? (unsigned)steps[j].kbps * 1000 : 3000000));
             assert(last_rate.initial_qp == expected && last_rate.min_qp == expected);
             assert(enc->constrained == (expected != 0));
@@ -124,6 +141,15 @@ static void adaptive_rate(uint32_t codec)
         rk_encoder_destroy(enc);
     }
     assert(unsetenv(key) == 0);
+    struct onekvm_video_encoder_options_v1 options = { .base = cfg, .adaptive_compression = 1 };
+    options.base.struct_size = sizeof(options);
+    assert(rk_encoder_create(&options.base, &opaque, error, sizeof(error)) == 0);
+    struct rk_encoder *idle = opaque;
+    assert(idle->config.struct_size == sizeof(cfg) && idle->adaptive_qp);
+    options.adaptive_compression = 0;
+    assert(rk_encoder_reset(idle, &options.base, error, sizeof(error)) == 0);
+    assert(!idle->adaptive_qp && idle->vcodec_fd < 0);
+    rk_encoder_destroy(idle);
 }
 
 int main(void)

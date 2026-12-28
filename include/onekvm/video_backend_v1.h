@@ -66,6 +66,9 @@ enum onekvm_video_pixel_format_v1 {
  * ONEKVM_VIDEO_RESOURCE_UNSUPPORTED for settings it cannot produce and then
  * changes nothing; accepted settings take effect when the encoder rebinds. */
 #define ONEKVM_VIDEO_FEATURE_SOURCE_RESET_WHILE_BOUND (1ull << 17)
+/* Optional encoder_create/reset tail for the advertised codecs. */
+#define ONEKVM_VIDEO_FEATURE_ADAPTIVE_COMPRESSION_H264 (1ull << 21)
+#define ONEKVM_VIDEO_FEATURE_ADAPTIVE_COMPRESSION_H265 (1ull << 22)
 
 enum onekvm_video_color_range_v1 {
     ONEKVM_VIDEO_COLOR_RANGE_UNKNOWN = 0,
@@ -150,6 +153,14 @@ struct onekvm_video_encoder_config_v1 {
     int32_t initial_qp;
     int32_t min_qp;
     int32_t max_qp;
+};
+
+/* Pass &base with base.struct_size = sizeof(struct onekvm_video_encoder_options_v1)
+ * only to encoder_create/reset. The allocation request embeds the fixed v1 base
+ * by value. Never copy the larger struct_size into a standalone base. */
+struct onekvm_video_encoder_options_v1 {
+    struct onekvm_video_encoder_config_v1 base;
+    uint32_t adaptive_compression; /* 0: disabled, 1: enable when rate-limited */
 };
 
 #define ONEKVM_VIDEO_FORMAT_OUT_OF_RANGE (1u << 0)

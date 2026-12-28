@@ -32,6 +32,10 @@ static const struct onekvm_video_backend_v1 kBackend = {
                 ONEKVM_VIDEO_FEATURE_LATENCY | ONEKVM_VIDEO_FEATURE_SOURCE_DISPLAY |
                 ONEKVM_VIDEO_FEATURE_SOURCE_DISPLAY_RGA |
                 ONEKVM_VIDEO_FEATURE_BOUND_ENCODED_TIME | ONEKVM_VIDEO_FEATURE_SOURCE_SNAPSHOT |
+#ifndef ONEKVM_HAVE_ROCKIT
+                ONEKVM_VIDEO_FEATURE_ADAPTIVE_COMPRESSION_H264 |
+                ONEKVM_VIDEO_FEATURE_ADAPTIVE_COMPRESSION_H265 |
+#endif
                 ONEKVM_VIDEO_FEATURE_SOURCE_RESET_WHILE_BOUND | RK_FEATURE_COLOR_INFO,
     .formats = kFormats,
     .format_count = (uint32_t)(sizeof(kFormats) / sizeof(kFormats[0])),
