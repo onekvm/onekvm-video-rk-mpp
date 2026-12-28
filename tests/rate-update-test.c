@@ -65,13 +65,20 @@ static void adaptive_rate(uint32_t codec)
         assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) < 0);
         assert(enc->constrained && enc->config.bitrate_kbps == 1900);
         fail_update = 0;
-        const int caps[] = {2200, 2400, 2200, 2000, 0, 1999};
-        const int floors[] = {floor_qp, 0, 0, floor_qp, 0, floor_qp};
-        for (unsigned j = 0; j < sizeof(caps) / sizeof(caps[0]); ++j) {
-            cfg.bitrate_kbps = caps[j];
+        const struct { int kbps, avc, hevc; } steps[] = {
+            {2000, 42, 40}, {2001, 41, 40}, {2100, 41, 40}, {2101, 40, 40},
+            {2169, 40, 40}, {2200, 40, 40}, {2201, 39, 40}, {2295, 39, 40},
+            {2300, 39, 40}, {2301, 38, 40}, {2399, 38, 40}, {2169, 40, 40},
+            {2000, 42, 40}, {2399, 38, 40}, {2400, 0, 0}, {2200, 0, 0},
+            {2000, 42, 40}, {0, 0, 0}, {1999, 42, 40},
+        };
+        for (unsigned j = 0; j < sizeof(steps) / sizeof(steps[0]); ++j) {
+            const int expected = codec == ONEKVM_VIDEO_CODEC_H265 ? steps[j].hevc : steps[j].avc;
+            cfg.bitrate_kbps = steps[j].kbps;
             assert(rk_encoder_reset(enc, &cfg, error, sizeof(error)) == 0);
-            assert(last_rate.bps == (caps[j] ? (unsigned)caps[j] * 1000 : 3000000));
-            assert(last_rate.initial_qp == floors[j] && last_rate.min_qp == floors[j]);
+            assert(last_rate.bps == (steps[j].kbps ? (unsigned)steps[j].kbps * 1000 : 3000000));
+            assert(last_rate.initial_qp == expected && last_rate.min_qp == expected);
+            assert(enc->constrained == (expected != 0));
             assert(!last_rate.max_qp && !enc->config.initial_qp && !enc->config.min_qp);
         }
         assert(rk_encoder_set_quality(enc, 0.8, error, sizeof(error)) == 0);

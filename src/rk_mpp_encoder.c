@@ -1111,14 +1111,20 @@ static int kmpp_apply_rate_locked(struct rk_encoder *enc,
                                   const struct onekvm_video_encoder_config_v1 *config,
                                   bool opening)
 {
+    enum { low_kbps = 2000, exit_kbps = 2400 };
     const int cap = config->bitrate_kbps;
     bool constrained = enc->adaptive_qp && enc->active_width == 1920 &&
                        enc->active_height == 1080 && enc->active_fps == 60 &&
                        !config->initial_qp && !config->min_qp && !config->max_qp &&
-                       cap > 0 && (cap <= 2000 || (enc->constrained && cap < 2400));
+                       cap > 0 && (cap <= low_kbps || (enc->constrained && cap < exit_kbps));
     /* Leave headroom below the driver's automatic I/P maxima (46/48).
      * A floor of 32 rarely binds on moving 1080p60 desktops. */
-    const int floor_qp = enc->config.codec == ONEKVM_VIDEO_CODEC_H265 ? 40 : 42;
+    int floor_qp = enc->config.codec == ONEKVM_VIDEO_CODEC_H265 ? 40 : 42;
+    /* A fixed AVC floor can hold a moving desktop below the browser's
+     * utilization threshold for the next increase. Ease it one QP per
+     * 100 kbit/s of headroom while returning from the low band. */
+    if (constrained && cap > low_kbps && enc->config.codec == ONEKVM_VIDEO_CODEC_H264)
+        floor_qp -= (cap - low_kbps + 99) / 100;
     struct kmpp_onekvm_rate rate = {
         .bps = (uint32_t)onekvm_target_bitrate_kbps(enc->active_width, enc->active_height,
                                                     config->quality_factor, cap) * 1000u,
