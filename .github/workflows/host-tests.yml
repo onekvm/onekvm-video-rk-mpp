@@ -1,0 +1,34 @@
+name: PicoKVM video host tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run host tests
+        run: |
+          cmake -S . -B build/host -DBUILD_TESTING=ON -DONEKVM_HAVE_ROCKIT=OFF
+          cmake --build build/host --parallel 4
+          ctest --test-dir build/host --output-on-failure --no-tests=error
+      - name: Check installed PicoKVM bitrate limits
+        run: |
+          cmake --install build/host --prefix "$RUNNER_TEMP/picokvm"
+          jq -e '.video_bitrate_kbps |
+            .minimum == 200 and .maximum == 4000 and
+            .default >= .minimum and .default <= .maximum' \
+            "$RUNNER_TEMP/picokvm/share/onekvm/device-backends/picokvm.json"

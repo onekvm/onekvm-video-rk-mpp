@@ -113,6 +113,9 @@ struct rk_encoder {
     uint8_t *au_slab[RK_AU_SLABS];
     uint8_t au_slab_busy[RK_AU_SLABS];
 #ifndef ONEKVM_HAVE_ROCKIT
+    uint32_t active_fps;
+    bool adaptive_qp;
+    bool constrained;
     pthread_t drain_thread;
     bool drain_started;
     atomic_bool drain_stop;
@@ -1102,6 +1105,55 @@ static int kmpp_setup_channel(struct rk_encoder *enc, int fd, struct kmpp_onekvm
     return 0;
 }
 
+/* Read the optional tail only at the public create/reset boundary. */
+static bool kmpp_adaptive_qp(const struct onekvm_video_encoder_config_v1 *config, bool fallback)
+{
+    if (config->struct_size < sizeof(struct onekvm_video_encoder_options_v1))
+        return fallback;
+    const struct onekvm_video_encoder_options_v1 *options = (const void *)config;
+    return options->adaptive_compression == 1;
+}
+
+/* Caller holds enc->mutex. The kernel applies min_qp to I and P, and
+ * requires qp_init >= min_qp. Keep the user's configuration unmodified. */
+static int kmpp_apply_rate_locked(struct rk_encoder *enc,
+                                  const struct onekvm_video_encoder_config_v1 *config,
+                                  bool adaptive, bool opening)
+{
+    enum { severe_kbps = 1200, low_kbps = 2000, exit_kbps = 2400 };
+    const int cap = config->bitrate_kbps;
+    bool constrained = adaptive && enc->active_width == 1920 &&
+                       enc->active_height == 1080 && enc->active_fps == 60 &&
+                       !config->initial_qp && !config->min_qp && !config->max_qp &&
+                       cap > 0 && (cap <= low_kbps || (enc->constrained && cap < exit_kbps));
+    /* A floor of 32 rarely binds on moving 1080p60 desktops. */
+    int floor_qp = enc->config.codec == ONEKVM_VIDEO_CODEC_H265 ? 40 : 42;
+    /* An explicit 48 lets the driver use two additional QP steps on
+     * AVC keyframes without changing its default P-frame ceiling. */
+    const bool tight_avc = constrained && cap <= severe_kbps &&
+                           enc->config.codec == ONEKVM_VIDEO_CODEC_H264;
+    /* A fixed AVC floor can hold a moving desktop below the browser's
+     * utilization threshold for the next increase. Ease it one QP per
+     * 100 kbit/s of headroom while returning from the low band. */
+    if (constrained && cap > low_kbps && enc->config.codec == ONEKVM_VIDEO_CODEC_H264)
+        floor_qp -= (cap - low_kbps + 99) / 100;
+    struct kmpp_onekvm_rate rate = {
+        .bps = (uint32_t)onekvm_target_bitrate_kbps(enc->active_width, enc->active_height,
+                                                    config->quality_factor, cap) * 1000u,
+        .initial_qp = constrained ? floor_qp : config->initial_qp,
+        .min_qp = constrained ? floor_qp : config->min_qp,
+        .max_qp = tight_avc ? 48 : config->max_qp,
+    };
+    if (kmpp_ioctl(enc->vcodec_fd, KMPP_VCODEC_CHAN_ONEKVM_RATE, 0, &rate, sizeof(rate)) != 0)
+        return -1;
+    enc->constrained = constrained;
+    if (!opening) {
+        fprintf(stderr, "rk-mpp: rate update bps=%u qp=%d/%d/%d\n", rate.bps,
+                rate.initial_qp, rate.min_qp, rate.max_qp);
+    }
+    return 0;
+}
+
 /* no_signal opens the channel for the cached no-signal frame: already at the
  * output size, BT.601 limited range like the cache, and a fixed GOP. */
 static int kmpp_open_encoder_inner(struct rk_encoder *enc, int width, int height, int fps,
@@ -1109,6 +1161,7 @@ static int kmpp_open_encoder_inner(struct rk_encoder *enc, int width, int height
 {
     struct kmpp_vcodec_attr attr;
     struct kmpp_onekvm_setup setup;
+    struct onekvm_video_encoder_config_v1 config;
     uint32_t coding;
     int fd;
     int dw = width;
@@ -1128,8 +1181,11 @@ static int kmpp_open_encoder_inner(struct rk_encoder *enc, int width, int height
         hor_stride = (uint32_t)dw;
     }
     memset(&attr, 0, sizeof(attr));
-    coding = enc->config.codec == ONEKVM_VIDEO_CODEC_H265 ? KMPP_VIDEO_CODING_HEVC
-                                                          : KMPP_VIDEO_CODING_AVC;
+    pthread_mutex_lock(&enc->mutex);
+    config = enc->config;
+    pthread_mutex_unlock(&enc->mutex);
+    coding = config.codec == ONEKVM_VIDEO_CODEC_H265 ? KMPP_VIDEO_CODING_HEVC
+                                                     : KMPP_VIDEO_CODING_AVC;
     attr.type = KMPP_CTX_ENC;
     attr.coding = (int32_t)coding;
     attr.chan_id = 0;
@@ -1151,10 +1207,10 @@ static int kmpp_open_encoder_inner(struct rk_encoder *enc, int width, int height
     setup.ver_stride = rk_ver_stride(fourcc, (uint32_t)height);
     setup.fmt = kmpp_fmt_from_fourcc(fourcc);
     setup.fps = fps > 0 ? (uint32_t)fps : 30u;
-    setup.bps = (uint32_t)onekvm_target_bitrate_kbps(width, height, enc->config.quality_factor,
-                                                     enc->config.bitrate_kbps) *
+    setup.bps = (uint32_t)onekvm_target_bitrate_kbps(width, height, config.quality_factor,
+                                                     config.bitrate_kbps) *
                 1000u;
-    setup.gop = no_signal ? RK_NS_GOP : (uint32_t)onekvm_auto_gop(enc->config.gop, fps);
+    setup.gop = no_signal ? RK_NS_GOP : (uint32_t)onekvm_auto_gop(config.gop, fps);
     setup.coding = coding;
     if (no_signal) {
         setup.range = KMPP_RANGE_MPEG;
@@ -1188,17 +1244,11 @@ static int kmpp_open_encoder_inner(struct rk_encoder *enc, int width, int height
     enc->vcodec_fd = fd;
     enc->active_width = width;
     enc->active_height = height;
-    {
-        struct kmpp_onekvm_rate rate = {
-            .bps = (uint32_t)onekvm_target_bitrate_kbps(width, height,
-                        enc->config.quality_factor, enc->config.bitrate_kbps) * 1000u,
-            .initial_qp = enc->config.initial_qp,
-            .min_qp = enc->config.min_qp,
-            .max_qp = enc->config.max_qp,
-        };
-        if (kmpp_ioctl(fd, KMPP_VCODEC_CHAN_ONEKVM_RATE, 0, &rate, sizeof(rate)) != 0) {
-            fprintf(stderr, "rk-mpp: initial rate update failed errno=%d\n", errno);
-        }
+    enc->active_fps = no_signal ? 0 : setup.fps;
+    enc->constrained = false;
+    /* A rate-only reset may have arrived while the channel was opening. */
+    if (kmpp_apply_rate_locked(enc, &enc->config, enc->adaptive_qp, true) != 0) {
+        fprintf(stderr, "rk-mpp: initial rate update failed errno=%d\n", errno);
     }
     pthread_mutex_unlock(&enc->mutex);
     (void)kmpp_ioctl(fd, KMPP_VCODEC_CHAN_CONTROL, KMPP_ENC_SET_IDR_FRAME, NULL, 0);
@@ -2696,10 +2746,13 @@ int32_t rk_encoder_create(const struct onekvm_video_encoder_config_v1 *config, v
     atomic_init(&enc->color_info, 0u);
     atomic_init(&enc->stream_range, ONEKVM_VIDEO_COLOR_RANGE_UNSPECIFIED);
     enc->config = *config;
+    enc->config.struct_size = sizeof(enc->config);
     enc->config.codec = onekvm_resolved_codec(config->codec);
     enc->capture_fd = -1;
     enc->vcodec_fd = -1;
 #ifndef ONEKVM_HAVE_ROCKIT
+    const char *opt = getenv("ONEKVM_KMPP_ADAPTIVE_QP");
+    enc->adaptive_qp = kmpp_adaptive_qp(config, opt && !strcmp(opt, "1"));
     enc->ns_fd = -1;
     atomic_init(&enc->drain_stop, false);
     enc->capture_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -2772,30 +2825,21 @@ int32_t rk_encoder_reset(void *opaque, const struct onekvm_video_encoder_config_
         }
         /* Reconfigure the JPEG channel at the next read, without losing CIF. */
         enc->config = *config;
+        enc->config.struct_size = sizeof(enc->config);
         pthread_mutex_unlock(&enc->mutex);
         return 0;
     }
+    const bool adaptive = kmpp_adaptive_qp(config, enc->adaptive_qp);
     if (enc->config.codec == onekvm_resolved_codec(config->codec) &&
         enc->config.fps == config->fps && enc->config.gop == config->gop) {
-        if (enc->vcodec_fd >= 0) {
-            struct kmpp_onekvm_rate rate = {
-                .bps = (uint32_t)onekvm_target_bitrate_kbps(enc->active_width,
-                            enc->active_height, config->quality_factor,
-                            config->bitrate_kbps) * 1000u,
-                .initial_qp = config->initial_qp,
-                .min_qp = config->min_qp,
-                .max_qp = config->max_qp,
-            };
-            if (kmpp_ioctl(enc->vcodec_fd, KMPP_VCODEC_CHAN_ONEKVM_RATE, 0,
-                           &rate, sizeof(rate)) != 0) {
-                onekvm_set_error(error, error_capacity, "runtime rate update: %s", strerror(errno));
-                pthread_mutex_unlock(&enc->mutex);
-                return -1;
-            }
-            fprintf(stderr, "rk-mpp: rate update bps=%u qp=%d/%d/%d\n", rate.bps,
-                    rate.initial_qp, rate.min_qp, rate.max_qp);
+        if (enc->vcodec_fd >= 0 && kmpp_apply_rate_locked(enc, config, adaptive, false) != 0) {
+            onekvm_set_error(error, error_capacity, "runtime rate update: %s", strerror(errno));
+            pthread_mutex_unlock(&enc->mutex);
+            return -1;
         }
+        enc->adaptive_qp = adaptive;
         enc->config = *config;
+        enc->config.struct_size = sizeof(enc->config);
         enc->config.codec = onekvm_resolved_codec(config->codec);
         pthread_mutex_unlock(&enc->mutex);
         return 0;
@@ -2804,7 +2848,11 @@ int32_t rk_encoder_reset(void *opaque, const struct onekvm_video_encoder_config_
     if (enc->capture_started) {
         stop_bound_locked(enc);
     }
+#ifndef ONEKVM_HAVE_ROCKIT
+    enc->adaptive_qp = adaptive;
+#endif
     enc->config = *config;
+    enc->config.struct_size = sizeof(enc->config);
     enc->config.codec = onekvm_resolved_codec(config->codec);
     pthread_mutex_unlock(&enc->mutex);
     return 0;
@@ -2829,10 +2877,14 @@ int32_t rk_encoder_set_quality(void *opaque, double quality_factor, char *error,
         return -1;
     }
     pthread_mutex_lock(&enc->mutex);
-    struct onekvm_video_encoder_config_v1 config = enc->config;
-    config.quality_factor = quality_factor;
+    struct onekvm_video_encoder_options_v1 options = { .base = enc->config };
+    options.base.quality_factor = quality_factor;
+#ifndef ONEKVM_HAVE_ROCKIT
+    options.base.struct_size = sizeof(options);
+    options.adaptive_compression = enc->adaptive_qp;
+#endif
     pthread_mutex_unlock(&enc->mutex);
-    return rk_encoder_reset(enc, &config, error, error_capacity);
+    return rk_encoder_reset(enc, &options.base, error, error_capacity);
 }
 
 int32_t rk_encoder_request_keyframe(void *opaque, char *error, uint32_t error_capacity)
