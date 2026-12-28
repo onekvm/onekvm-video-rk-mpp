@@ -140,16 +140,30 @@ int main(void)
     assert(encoder.q_count == 2 && encoder.vcodec_fd == 42);
     assert(rk_encoder_set_quality(&encoder, 0.7, error, sizeof(error)) == 0);
     assert(updates == 2 && encoder.config.quality_factor == 0.7);
+    /* Keep old out-of-range settings usable within the KMPP ioctl limits. */
+    const struct { int kbps; uint32_t bps; } cases[] = {
+        {100, 200000}, {200, 200000}, {4000, 4000000}, {8000, 4000000}, {1500, 1500000},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        config.bitrate_kbps = cases[i].kbps;
+        last_rate.bps = 0;
+        assert(rk_encoder_reset(&encoder, &config, error, sizeof(error)) == 0);
+        assert(last_rate.bps == cases[i].bps);
+        assert(encoder.config.bitrate_kbps == cases[i].kbps);
+        assert(updates == 3 + i);
+    }
+    const unsigned before_failure = updates;
     fail_update = -1;
     config.bitrate_kbps = 2200;
     assert(rk_encoder_reset(&encoder, &config, error, sizeof(error)) == -1);
+    assert(updates == before_failure + 1);
     assert(encoder.config.bitrate_kbps == 1500 && encoder.capture_started);
     encoder.capture_started = false;
     encoder.vcodec_fd = -1;
     fail_update = 0;
     config.codec = ONEKVM_VIDEO_CODEC_H265;
     assert(rk_encoder_reset(&encoder, &config, error, sizeof(error)) == 0);
-    assert(encoder.config.codec == ONEKVM_VIDEO_CODEC_H265 && updates == 3);
+    assert(encoder.config.codec == ONEKVM_VIDEO_CODEC_H265 && updates == before_failure + 1);
     pthread_mutex_destroy(&encoder.mutex);
     {
         void *opaque;

@@ -25,3 +25,10 @@ jobs:
           cmake -S . -B build/host -DBUILD_TESTING=ON -DONEKVM_HAVE_ROCKIT=OFF
           cmake --build build/host --parallel 4
           ctest --test-dir build/host --output-on-failure --no-tests=error
+      - name: Check installed PicoKVM bitrate limits
+        run: |
+          cmake --install build/host --prefix "$RUNNER_TEMP/picokvm"
+          jq -e '.video_bitrate_kbps |
+            .minimum == 200 and .maximum == 4000 and
+            .default >= .minimum and .default <= .maximum' \
+            "$RUNNER_TEMP/picokvm/share/onekvm/device-backends/picokvm.json"
